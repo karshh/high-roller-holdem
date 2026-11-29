@@ -175,8 +175,10 @@ html, body {
   flex-shrink: 0;
   z-index: 50;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px 16px;
   padding: 10px 24px;
   background: linear-gradient(to bottom, rgba(16, 6, 10, 0.98), rgba(10, 4, 6, 0.96));
   border-bottom: 1px solid rgba(212, 175, 55, 0.35);
@@ -187,6 +189,8 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
   font-weight: 800;
   letter-spacing: 2px;
   font-size: 14px;
@@ -198,8 +202,11 @@ html, body {
 
 .stats-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  justify-content: flex-end;
+  gap: 8px 10px;
+  max-width: 100%;
 }
 .stat-pill {
   padding: 4px 12px;
@@ -208,6 +215,8 @@ html, body {
   border-radius: 20px;
   font-size: 12px;
   color: #e5e7eb;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .stat-pill span {
   color: var(--gold-primary);
@@ -223,6 +232,8 @@ html, body {
   font-weight: 700;
   color: var(--gold-light);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.2s ease;
 }
 .nav-pill-btn:hover {
@@ -2045,6 +2056,17 @@ html, body {
   .table-camera { margin-top: 48px; }
   .table-scene { transform: scale(0.74); }
 }
+@media (max-width: 1120px) {
+  .top-nav {
+    justify-content: center;
+    padding: 8px 14px;
+    gap: 6px 12px;
+  }
+  .stats-bar {
+    justify-content: center;
+    gap: 6px 8px;
+  }
+}
 @media (max-width: 1060px) {
   .table-scene { transform: scale(0.82); }
 }
@@ -2185,7 +2207,11 @@ html, body {
 /* Short landscape viewports (e.g. 844x390 phone landscape) */
 @media (max-height: 520px) {
   .top-nav {
-    padding: 4px 12px;
+    padding: 4px 10px;
+    gap: 4px 8px;
+  }
+  .stats-bar {
+    gap: 4px 6px;
   }
   .brand {
     font-size: 12px;
@@ -2193,8 +2219,8 @@ html, body {
   }
   .nav-pill-btn,
   .stat-pill {
-    font-size: 11px;
-    padding: 2px 8px;
+    font-size: 10.5px;
+    padding: 2px 7px;
   }
   .icon-btn {
     width: 26px;

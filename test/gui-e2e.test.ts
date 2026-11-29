@@ -3945,6 +3945,183 @@ test(
           },
         );
       });
+
+      // ----------------------------------------------------------------------
+      // TEST 21: PR #34 Responsive Header, Table Pots Avoidance, and Phone Reflow Transition Duration
+      // ----------------------------------------------------------------------
+      await t.test('header stays onscreen at 690x800, zoomed opponent stays clear of open Table Pots at 690x800 & 390x844, and dialogue wrap preserves zoom transition duration at 1x', async () => {
+        // 1. Intermediate (690x800) & phone (390x844) with Table Pots OPEN:
+        //    all header controls stay onscreen and focused opponent stays completely clear of Table Pots
+        for (const vp of [
+          { width: 690, height: 800 },
+          { width: 390, height: 844 },
+        ]) {
+          await withGamePage(
+            async ({ page }) => {
+              for (const id of ['reginald', 'meiling', 'elon', 'buck']) {
+                await page.locator(`.opponent-pick-card[data-opp-id="${id}"]`).click();
+              }
+              await page.locator('#btn-confirm-opponents').click();
+              await waitForPromptReady(page, 'Choose table difficulty:');
+
+              await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+              await page.waitForSelector('.character-container.is-thinking[data-opp-id="elon"]', { timeout: 5000 });
+              await page.waitForTimeout(220);
+
+              const layout = await page.evaluate(() => {
+                const vw = window.innerWidth;
+                const headerControls = Array.from(document.querySelectorAll('.top-nav button, .top-nav .stat-pill')).map((el) => {
+                  const r = el.getBoundingClientRect();
+                  return { id: el.id, left: r.left, right: r.right, width: r.width };
+                });
+                const cam = document.getElementById('table-camera')!;
+                const vpRect = document.querySelector('.pov-viewport')!.getBoundingClientRect();
+                const potsRect = document.getElementById('pots-window')!.getBoundingClientRect();
+                const seat = document.querySelector('.character-container[data-opp-id="elon"]')!;
+                const np = seat.querySelector('.character-nameplate')!.getBoundingClientRect();
+                const bub = seat.querySelector('.opponent-bubble')!.getBoundingClientRect();
+                const av = seat.querySelector('.opponent-avatar')!.getBoundingClientRect();
+                const overlaps = (a: DOMRect, b: DOMRect) =>
+                  a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+                return {
+                  vw,
+                  headerControls,
+                  camState: cam.dataset['cameraState'] || '',
+                  camZoom: Number(cam.dataset['cameraZoom'] || '1'),
+                  npOverlapsPots: overlaps(np, potsRect),
+                  bubOverlapsPots: overlaps(bub, potsRect),
+                  avOverlapsPots: overlaps(av, potsRect),
+                  npInsideVp: np.left >= vpRect.left - 2 && np.right <= vpRect.right + 2 && np.top >= vpRect.top - 2,
+                  bubInsideVp: bub.left >= vpRect.left - 2 && bub.right <= vpRect.right + 2 && bub.top >= vpRect.top - 2,
+                  avInsideVp: av.bottom <= vpRect.bottom + 2,
+                };
+              });
+
+              for (const ctrl of layout.headerControls) {
+                assert.ok(
+                  ctrl.left >= 0 && ctrl.right <= layout.vw + 1,
+                  `Header control #${ctrl.id} overflowed at ${vp.width}x${vp.height}: [${ctrl.left}, ${ctrl.right}] vs vw=${layout.vw}`,
+                );
+              }
+              assert.ok(
+                layout.headerControls.some((c) => c.id === 'sound-toggle'),
+                'Expected #sound-toggle in header controls',
+              );
+              assert.ok(
+                layout.headerControls.some((c) => c.id === 'camera-zoom-toggle-btn'),
+                'Expected #camera-zoom-toggle-btn in header controls',
+              );
+              assert.equal(layout.camState, 'focused', `Expected Elon focused cleanly at ${vp.width}x${vp.height}`);
+              assert.ok(layout.camZoom >= 1.15, `Expected zoom >= 1.15 at ${vp.width}x${vp.height}, got ${layout.camZoom}`);
+              assert.equal(layout.npOverlapsPots, false, `Nameplate must not overlap Table Pots at ${vp.width}x${vp.height}`);
+              assert.equal(layout.bubOverlapsPots, false, `Speech bubble must not overlap Table Pots at ${vp.width}x${vp.height}`);
+              assert.equal(layout.avOverlapsPots, false, `Avatar must not overlap Table Pots at ${vp.width}x${vp.height}`);
+              assert.equal(layout.npInsideVp, true, `Nameplate must stay inside viewport at ${vp.width}x${vp.height}`);
+              assert.equal(layout.bubInsideVp, true, `Speech bubble must stay inside viewport at ${vp.width}x${vp.height}`);
+              assert.equal(layout.avInsideVp, true, `Avatar must stay inside viewport at ${vp.width}x${vp.height}`);
+            },
+            {
+              turnSpeed: 0.25,
+              viewport: vp,
+              engineOptions: {
+                initialButtonSeatIndex: 0,
+                random: () => 0.5,
+              },
+            },
+          );
+        }
+
+        // 2. Phone (390x844) with Table Pots CLOSED at 1x speed: dialogue wrapping changes viewport height,
+        //    and the camera zoom-in transition duration must stay > 0s (never snapped to 0ms / .camera-instant)
+        await withGamePage(
+          async ({ page }) => {
+            for (const id of ['reginald', 'meiling', 'elon', 'buck']) {
+              await page.locator(`.opponent-pick-card[data-opp-id="${id}"]`).click();
+            }
+            await page.locator('#btn-confirm-opponents').click();
+            await waitForPromptReady(page, 'Choose table difficulty:');
+            await page.locator('#pots-toggle-btn').click();
+
+            await page.evaluate(() => {
+              const samples: Array<{ oppId: string; durationSec: number; instant: boolean }> = [];
+              (window as unknown as { __PHONE_DUR_SAMPLES__: typeof samples }).__PHONE_DUR_SAMPLES__ = samples;
+              const cam = document.getElementById('table-camera')!;
+              const vp = document.querySelector('.pov-viewport')!;
+              let lastH = vp.getBoundingClientRect().height;
+              let heightChanges = 0;
+              (window as unknown as { __PHONE_VP_CHANGES__: () => number }).__PHONE_VP_CHANGES__ = () => heightChanges;
+              const capture = () => {
+                const h = vp.getBoundingClientRect().height;
+                if (Math.abs(h - lastH) > 0.5) {
+                  heightChanges += 1;
+                  lastH = h;
+                }
+                if (cam.dataset['cameraState'] === 'focused') {
+                  samples.push({
+                    oppId: cam.dataset['focusedOppId'] || '',
+                    durationSec: parseFloat(getComputedStyle(cam).transitionDuration || '0'),
+                    instant: cam.classList.contains('camera-instant'),
+                  });
+                }
+              };
+              const mo = new MutationObserver(capture);
+              mo.observe(cam, { attributes: true, attributeFilter: ['style', 'class', 'data-camera-state'] });
+              const ro = new ResizeObserver(capture);
+              ro.observe(vp);
+              let rafId = 0;
+              const tick = () => {
+                capture();
+                rafId = requestAnimationFrame(tick);
+              };
+              rafId = requestAnimationFrame(tick);
+              (window as unknown as { __STOP_PHONE_DUR__: () => void }).__STOP_PHONE_DUR__ = () => {
+                cancelAnimationFrame(rafId);
+                mo.disconnect();
+                ro.disconnect();
+              };
+            });
+
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            const durationReport = await page.evaluate(() => {
+              (window as unknown as { __STOP_PHONE_DUR__: () => void }).__STOP_PHONE_DUR__();
+              const samples = (
+                window as unknown as {
+                  __PHONE_DUR_SAMPLES__: Array<{ oppId: string; durationSec: number; instant: boolean }>;
+                }
+              ).__PHONE_DUR_SAMPLES__;
+              return {
+                vpHeightChanges: (window as unknown as { __PHONE_VP_CHANGES__: () => number }).__PHONE_VP_CHANGES__(),
+                sampleCount: samples.length,
+                focusedOpps: [...new Set(samples.map((s) => s.oppId))],
+                snappedSamples: samples.filter((s) => s.instant || s.durationSec <= 0),
+                minDurationSec: samples.reduce((min, s) => Math.min(min, s.durationSec), Infinity),
+              };
+            });
+
+            assert.ok(durationReport.vpHeightChanges > 0, 'Expected dialogue wrapping to change viewport height at 390x844');
+            assert.ok(durationReport.sampleCount > 0, 'Expected focused camera samples during 1x playback');
+            assert.deepEqual(durationReport.focusedOpps, ['elon', 'buck']);
+            assert.deepEqual(
+              durationReport.snappedSamples,
+              [],
+              `Zoom-in transition must not drop to 0s during dialogue wrap, saw: ${JSON.stringify(durationReport.snappedSamples)}`,
+            );
+            assert.ok(
+              durationReport.minDurationSec >= 0.18,
+              `Expected preserved transition duration >= 0.18s at 1x, saw ${durationReport.minDurationSec}s`,
+            );
+          },
+          {
+            viewport: { width: 390, height: 844 },
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+            },
+          },
+        );
+      });
     } finally {
       await browser.close();
     }

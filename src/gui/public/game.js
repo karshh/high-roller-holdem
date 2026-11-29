@@ -1141,8 +1141,12 @@
   const elTableScene = document.querySelector('.table-scene');
   const elPlayerPovArea = document.querySelector('.player-pov-area');
   let tableBaseScale = 1;
+  let lastFittedVpW = 0;
+  let lastFittedVpH = 0;
   let cameraFocusedOppId = null;
   let activeThinkingOppId = null;
+  let cameraTransitionStartTime = 0;
+  let cameraTransitionEndTime = 0;
 
   function readSavedCameraZoomPreference() {
     try {
@@ -1226,6 +1230,28 @@
     });
   }
 
+  function syncTableSceneLayout(vpRect) {
+    if (!elTableScene || !vpRect || vpRect.width <= 0 || vpRect.height <= 0) return;
+    const availW = Math.max(200, vpRect.width - 12);
+    const availH = Math.max(120, vpRect.height - 12);
+    // Projected 3D table spans ~1115px wide; overhead stack (name+stack card + speech bubble above dealer at -230px)
+    // to table rail bottom (+450px) spans ~690px tall so chat bubbles & nameplates are NEVER cut off by top-nav!
+    const scaleX = availW / 1140;
+    const scaleY = availH / 700;
+    const scale = Math.max(0.20, Math.min(1, scaleX, scaleY));
+    tableBaseScale = scale;
+    lastFittedVpW = vpRect.width;
+    lastFittedVpH = vpRect.height;
+
+    // Shift downward proportionally so overhead nameplate + speech bubble above Dealer/Top seats stay well below top-nav
+    const marginTop = Math.round(180 * scale);
+    elTableScene.style.transform = `scale(${scale.toFixed(4)})`;
+    elTableScene.style.marginTop = '0px';
+    if (elTableCamera) {
+      elTableCamera.style.marginTop = `${marginTop}px`;
+    }
+  }
+
   function focusCameraOnOpponent(oppId, options = {}) {
     if (!cameraZoomEnabled) return;
     if (!elPovViewport || !elPovPerspective || !elTableCamera || !elTableScene) return;
@@ -1233,11 +1259,28 @@
     if (!seatEl) return;
 
     const vpRect = elPovViewport.getBoundingClientRect();
-    const perspRect = elPovPerspective.getBoundingClientRect();
     if (vpRect.width <= 0 || vpRect.height <= 0) return;
 
-    const durationMs = getCameraTransitionMs(480, Boolean(options.immediate));
-    applyCameraDuration(durationMs);
+    // Synchronize responsive scene scale before measuring if a HUD reflow (e.g. wrapped dialogue) just changed viewport height
+    if (Math.abs(vpRect.width - lastFittedVpW) > 0.5 || Math.abs(vpRect.height - lastFittedVpH) > 0.5) {
+      syncTableSceneLayout(vpRect);
+    }
+
+    const perspRect = elPovPerspective.getBoundingClientRect();
+    const immediate = Boolean(options.immediate);
+    const isReframingSameSeat = Boolean(options.preserveTransition && cameraFocusedOppId === oppId);
+    const fullDurationMs = getCameraTransitionMs(480, immediate);
+    let durationMs = fullDurationMs;
+    if (isReframingSameSeat && fullDurationMs > 0) {
+      const now = performance.now();
+      const elapsed = now - cameraTransitionStartTime;
+      const remaining = Math.round(cameraTransitionEndTime - now);
+      if (remaining > 0) {
+        durationMs = elapsed <= 80 ? fullDurationMs : Math.max(180, remaining);
+      } else {
+        durationMs = getCameraTransitionMs(220, false);
+      }
+    }
 
     // Measure untransformed center of .table-camera in .pov-viewport coordinates
     const camCx = perspRect.left - vpRect.left + elTableCamera.offsetLeft + elTableCamera.offsetWidth / 2;
@@ -1245,11 +1288,18 @@
 
     // Measure target opponent (overhead nameplate + speech bubble + avatar + chair) in .table-scene local coords
     const overheadEl = seatEl.querySelector('.seat-overhead-stack');
-    const overheadH = Math.max(104, overheadEl ? overheadEl.offsetHeight : 112);
-    const localTop = seatEl.offsetTop - 12 - overheadH;
+    const nameplateEl = seatEl.querySelector('.character-nameplate');
+    const bubbleEl = seatEl.querySelector('.opponent-bubble');
+    const overheadH = Math.max(108, overheadEl ? overheadEl.offsetHeight : 114);
+    const localTop = seatEl.offsetTop - 12 - overheadH - 4;
     const localBottom = seatEl.offsetTop + Math.max(146, seatEl.offsetHeight) + 18;
     const localSubjectH = Math.max(220, localBottom - localTop);
-    const localSubjectW = Math.max(210, seatEl.offsetWidth + 72);
+    const localOverheadW = Math.max(
+      overheadEl ? overheadEl.offsetWidth : 0,
+      nameplateEl ? nameplateEl.offsetWidth : 0,
+      bubbleEl ? bubbleEl.offsetWidth : 0,
+    );
+    const localSubjectW = Math.max(172, seatEl.offsetWidth, localOverheadW);
     const localCenterX = seatEl.offsetLeft; // horizontal center because seats use transform: translateX(-50%)
     const localCenterY = (localTop + localBottom) / 2;
 
@@ -1258,37 +1308,67 @@
     const dx = (localCenterX - sceneCenterX) * tableBaseScale;
     const dy = (localCenterY - sceneCenterY) * tableBaseScale;
 
-    // Safe vertical band strictly between top nav and foreground player cards
+    // Safe viewport band strictly between top nav and foreground player cards
     const rawPlayerH = elPlayerPovArea ? elPlayerPovArea.getBoundingClientRect().height : 95;
     const bottomReserve = Math.min(vpRect.height * 0.34, rawPlayerH) + 8;
-    const topPad = 12;
-    const availH = Math.max(110, vpRect.height - topPad - bottomReserve);
-    const availW = Math.max(180, vpRect.width - 28);
+    const topPad = 10;
+    const sidePad = 12;
+    const fullX0 = sidePad;
+    const fullX1 = vpRect.width - sidePad;
+    const fullY0 = topPad;
+    const fullY1 = vpRect.height - bottomReserve;
 
     const baseSubjectW = localSubjectW * tableBaseScale;
     const baseSubjectH = localSubjectH * tableBaseScale;
+    const minZoom = 1.15;
     const maxZoom = vpRect.width < 660 ? 1.85 : 1.65;
-    const fitZoomH = baseSubjectH > 0 ? availH / baseSubjectH : maxZoom;
-    const fitZoomW = baseSubjectW > 0 ? availW / baseSubjectW : maxZoom;
-    const zoom = Math.max(1.18, Math.min(maxZoom, fitZoomH, fitZoomW));
 
-    const goalY = topPad + availH / 2;
-    let goalX = vpRect.width / 2;
+    const evaluateRegion = (x0, y0, x1, y1, preferViewportCenterX) => {
+      const rw = x1 - x0;
+      const rh = y1 - y0;
+      if (rw <= 0 || rh <= 0 || baseSubjectW <= 0 || baseSubjectH <= 0) return null;
+      const fitZoom = Math.min(maxZoom, rw / baseSubjectW, rh / baseSubjectH);
+      if (fitZoom < minZoom) return null;
+      const halfW = (baseSubjectW * fitZoom) / 2;
+      const minGoalX = x0 + halfW;
+      const maxGoalX = x1 - halfW;
+      const idealX = vpRect.width / 2;
+      const goalX =
+        preferViewportCenterX && idealX >= minGoalX && idealX <= maxGoalX ? idealX : (x0 + x1) / 2;
+      const goalY = (y0 + y1) / 2;
+      return { zoom: fitZoom, goalX, goalY };
+    };
 
-    // Keep zoomed opponent clear of an open Table Pots panel when viewport width allows
-    if (elPotsWindow && elPotsWindow.classList.contains('open')) {
+    let chosen = null;
+    const potsOpen = Boolean(elPotsWindow && elPotsWindow.classList.contains('open'));
+    if (potsOpen) {
       const potsRect = elPotsWindow.getBoundingClientRect();
       const potsRight = Math.max(0, potsRect.right - vpRect.left);
-      if (vpRect.width - potsRight >= 280) {
-        const halfZoomedW = (baseSubjectW * zoom) / 2;
-        const minClearX = potsRight + 14 + halfZoomedW;
-        const maxClearX = vpRect.width - 16 - halfZoomedW;
-        if (minClearX <= maxClearX) {
-          goalX = Math.min(maxClearX, Math.max(goalX, minClearX));
-        }
+      const potsBottom = Math.max(0, potsRect.bottom - vpRect.top);
+      const sideCandidate = evaluateRegion(potsRight + 10, fullY0, fullX1, fullY1, true);
+      const belowCandidate = evaluateRegion(fullX0, potsBottom + 10, fullX1, fullY1, true);
+      if (sideCandidate && belowCandidate) {
+        chosen = sideCandidate.zoom >= belowCandidate.zoom - 0.08 ? sideCandidate : belowCandidate;
+      } else {
+        chosen = sideCandidate || belowCandidate;
       }
+    } else {
+      chosen = evaluateRegion(fullX0, fullY0, fullX1, fullY1, true);
     }
 
+    if (!chosen) {
+      // Subject cannot fit cleanly beside or below Table Pots -> keep wide camera for this turn
+      resetCameraZoom({ immediate });
+      return;
+    }
+
+    applyCameraDuration(durationMs);
+    if (!isReframingSameSeat) {
+      cameraTransitionStartTime = performance.now();
+      cameraTransitionEndTime = cameraTransitionStartTime + durationMs;
+    }
+
+    const { zoom, goalX, goalY } = chosen;
     const tx = goalX - camCx - dx * zoom;
     const ty = goalY - camCy - dy * zoom;
 
@@ -1309,6 +1389,8 @@
     applyCameraDuration(durationMs);
 
     cameraFocusedOppId = null;
+    cameraTransitionStartTime = performance.now();
+    cameraTransitionEndTime = cameraTransitionStartTime + durationMs;
     clearFocusedSeatClasses();
     elTableCamera.classList.remove('is-zoomed');
     elTableCamera.dataset.cameraState = 'idle';
@@ -1437,8 +1519,8 @@
     if (elPotsToggleBtn) {
       elPotsToggleBtn.classList.toggle('active', shouldOpen);
     }
-    if (cameraFocusedOppId) {
-      focusCameraOnOpponent(cameraFocusedOppId);
+    if (isPlayingTurns && activeThinkingOppId && cameraZoomEnabled && !skipCurrentPlayback) {
+      focusCameraOnOpponent(activeThinkingOppId, { preserveTransition: Boolean(cameraFocusedOppId) });
     }
   }
 
@@ -2812,24 +2894,10 @@
     const vpRect = elPovViewport.getBoundingClientRect();
     if (vpRect.width <= 0 || vpRect.height <= 0) return;
 
-    const availW = Math.max(200, vpRect.width - 12);
-    const availH = Math.max(120, vpRect.height - 12);
-    // Projected 3D table spans ~1115px wide; overhead stack (name+stack card + speech bubble above dealer at -230px)
-    // to table rail bottom (+450px) spans ~690px tall so chat bubbles & nameplates are NEVER cut off by top-nav!
-    const scaleX = availW / 1140;
-    const scaleY = availH / 700;
-    const scale = Math.max(0.20, Math.min(1, scaleX, scaleY));
-    tableBaseScale = scale;
-
-    // Shift downward proportionally so overhead nameplate + speech bubble above Dealer/Top seats stay well below top-nav
-    const marginTop = Math.round(180 * scale);
-    elTableScene.style.transform = `scale(${scale.toFixed(4)})`;
-    elTableScene.style.marginTop = '0px';
-    if (elTableCamera) {
-      elTableCamera.style.marginTop = `${marginTop}px`;
-    }
-    if (cameraFocusedOppId) {
-      focusCameraOnOpponent(cameraFocusedOppId, { immediate: true });
+    syncTableSceneLayout(vpRect);
+    const activeOppId = cameraFocusedOppId || (isPlayingTurns && activeThinkingOppId && cameraZoomEnabled && !skipCurrentPlayback ? activeThinkingOppId : null);
+    if (activeOppId) {
+      focusCameraOnOpponent(activeOppId, { preserveTransition: true });
     }
   }
 
