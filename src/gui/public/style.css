@@ -175,8 +175,10 @@ html, body {
   flex-shrink: 0;
   z-index: 50;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px 16px;
   padding: 10px 24px;
   background: linear-gradient(to bottom, rgba(16, 6, 10, 0.98), rgba(10, 4, 6, 0.96));
   border-bottom: 1px solid rgba(212, 175, 55, 0.35);
@@ -187,6 +189,8 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
   font-weight: 800;
   letter-spacing: 2px;
   font-size: 14px;
@@ -198,8 +202,11 @@ html, body {
 
 .stats-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  justify-content: flex-end;
+  gap: 8px 10px;
+  max-width: 100%;
 }
 .stat-pill {
   padding: 4px 12px;
@@ -208,6 +215,8 @@ html, body {
   border-radius: 20px;
   font-size: 12px;
   color: #e5e7eb;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .stat-pill span {
   color: var(--gold-primary);
@@ -223,6 +232,8 @@ html, body {
   font-weight: 700;
   color: var(--gold-light);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.2s ease;
 }
 .nav-pill-btn:hover {
@@ -259,7 +270,7 @@ html, body {
   position: absolute;
   top: 12px;
   left: 16px;
-  width: 332px;
+  width: 404px;
   background: rgba(12, 16, 26, 0.93);
   border: 1.5px solid rgba(212, 175, 55, 0.6);
   border-radius: 10px;
@@ -320,18 +331,20 @@ html, body {
 
 .pots-window-cols {
   display: grid;
-  grid-template-columns: minmax(0, 1.75fr) minmax(44px, 0.65fr) minmax(44px, 0.65fr) minmax(48px, 0.7fr);
-  column-gap: 6px;
+  grid-template-columns: minmax(0, 1.55fr) minmax(42px, 0.58fr) minmax(52px, 0.72fr) minmax(60px, 0.84fr) minmax(46px, 0.64fr);
+  column-gap: 5px;
+  align-items: end;
   padding: 5px 10px;
   font-size: 9px;
   font-weight: 700;
-  letter-spacing: 0.7px;
+  letter-spacing: 0.5px;
+  line-height: 1.15;
   text-transform: uppercase;
   color: #9ca3af;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 .pots-window-cols span {
-  white-space: nowrap;
+  white-space: normal;
 }
 .pots-window-cols span:not(:first-child) {
   text-align: right;
@@ -345,8 +358,8 @@ html, body {
 
 .pots-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.75fr) minmax(44px, 0.65fr) minmax(44px, 0.65fr) minmax(48px, 0.7fr);
-  column-gap: 6px;
+  grid-template-columns: minmax(0, 1.55fr) minmax(42px, 0.58fr) minmax(52px, 0.72fr) minmax(60px, 0.84fr) minmax(46px, 0.64fr);
+  column-gap: 5px;
   align-items: center;
   padding: 5px 10px;
   font-size: 11px;
@@ -411,6 +424,8 @@ html, body {
   white-space: nowrap;
 }
 .pots-val.in-pot { color: #fde68a; }
+.pots-val.payout { color: #94a3b8; }
+.pots-val.payout.has-payout { color: #fbbf24; }
 .pots-val.won { color: #60a5fa; }
 .pots-val.stack { color: #34d399; }
 
@@ -485,6 +500,27 @@ html, body {
   background: rgba(16, 185, 129, 0.25);
   border-color: #34d399;
   color: #6ee7b7;
+}
+
+.table-rules-cue {
+  flex-shrink: 0;
+  padding: 7px 16px;
+  background: rgba(212, 175, 55, 0.12);
+  border-bottom: 1px solid rgba(212, 175, 55, 0.3);
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.table-rules-cue strong {
+  color: var(--gold-light);
+}
+.table-rules-cue.hud-rules-cue {
+  border: 1px solid rgba(212, 175, 55, 0.4);
+  border-radius: 8px;
+  padding: 6px 14px;
+}
+.table-rules-cue[hidden] {
+  display: none !important;
 }
 
 .opponent-picker-grid {
@@ -626,6 +662,16 @@ html, body {
   z-index: 5;
 }
 
+.game-main-column {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .pov-viewport {
   position: relative;
   flex: 1;
@@ -637,6 +683,32 @@ html, body {
   align-items: center;
   justify-content: center;
   z-index: 5;
+}
+.pov-viewport::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 20;
+  background: radial-gradient(
+    ellipse at 50% 42%,
+    transparent 42%,
+    rgba(6, 2, 4, 0.34) 78%,
+    rgba(4, 1, 2, 0.56) 100%
+  );
+  opacity: 0;
+  transition: opacity var(--camera-zoom-duration, 420ms) ease;
+}
+.pov-viewport.camera-zoomed::after {
+  opacity: 1;
+}
+.casino-painting,
+.chandelier {
+  transition: opacity var(--camera-zoom-duration, 420ms) ease;
+}
+.pov-viewport.camera-zoomed .casino-painting,
+.pov-viewport.camera-zoomed .chandelier {
+  opacity: 0;
 }
 
 .pov-perspective-container {
@@ -651,17 +723,55 @@ html, body {
   justify-content: center;
 }
 
-/* Unified Scene anchoring all 5 seated characters & chairs behind the poker table */
-.table-scene {
+/* Cinematic Camera Rig wrapping the 3D table scene for opponent turn zoom-in / zoom-out */
+.table-camera {
   position: relative;
   width: 960px;
   height: 430px;
+  flex-shrink: 0;
   margin-top: 84px;
   display: flex;
   align-items: center;
   justify-content: center;
   transform-origin: center center;
+  transform: translate3d(0px, 0px, 0px) scale(1);
+  transition: transform var(--camera-zoom-duration, 480ms) cubic-bezier(0.22, 1, 0.36, 1);
+}
+.table-camera.is-zoomed {
+  will-change: transform;
+}
+.table-camera.camera-instant {
+  transition: none !important;
+}
+
+/* Unified Scene anchoring all 5 seated characters & chairs behind the poker table */
+.table-scene {
+  position: relative;
+  width: 960px;
+  height: 430px;
+  margin-top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
   transition: transform 0.3s ease;
+}
+
+.table-camera.is-zoomed .character-container:not(.camera-focused) {
+  opacity: 0.62;
+  filter: brightness(0.75);
+}
+.table-camera.is-zoomed .character-container.camera-focused {
+  z-index: 9;
+  opacity: 1;
+  filter: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .table-camera,
+  .pov-viewport::after {
+    transition: none !important;
+  }
 }
 
 /* ==========================================================================
@@ -1981,15 +2091,15 @@ html, body {
 
 .ad-slot-side {
   width: 184px;
-  padding: 8px 10px;
+  padding: 6px 10px;
   border-left: 1px solid rgba(212, 175, 55, 0.25);
   box-shadow: inset 6px 0 18px rgba(0, 0, 0, 0.65);
-  gap: 6px;
+  gap: 4px;
 }
 
 .ad-slot-bottom {
   width: 100%;
-  padding: 5px 16px 6px;
+  padding: 4px 16px 6px;
   border-top: 1px solid rgba(212, 175, 55, 0.28);
   background: linear-gradient(180deg, rgba(9, 11, 18, 0.97), rgba(5, 6, 10, 0.99));
   gap: 3px;
@@ -2038,13 +2148,14 @@ html, body {
 
 .ad-slot-side .ad-unit-frame {
   width: 160px;
-  height: min(600px, calc(100% - 22px));
-  max-height: 600px;
+  height: 600px;
+  flex-shrink: 0;
 }
 
 .ad-slot-bottom .ad-unit-frame {
-  width: min(728px, calc(100vw - 32px));
-  height: 76px;
+  width: 728px;
+  height: 90px;
+  flex-shrink: 0;
 }
 
 /* Mock Ad Card Styles (Vertical 160x600 & Horizontal 728x90 / 320x50) */
@@ -2242,10 +2353,11 @@ html, body {
 }
 
 /* Responsive Breakpoints for Ad Slots:
-   - Hide right-side 160x600 rail below 1280px width or below 640px height
-   - Compact 320x50 bottom banner on mobile portrait (<= 767px width)
-   - Hide BOTH ad slots on short landscape viewports (<= 600px height) */
-@media (max-width: 1279px), (max-height: 639px) {
+   - Hide right-side 160x600 rail unless viewport can fit the full 600px creative (>= 1280px wide & >= 800px tall)
+   - Exact 320x50 bottom banner on mobile portrait (<= 767px width, > 740px height)
+   - Hide bottom banner on short portrait phones (<= 767px width & <= 740px height) so all 5 community cards stay clear
+   - Hide BOTH ad slots on short landscape / compact-height viewports (<= 600px height) */
+@media (max-width: 1279px), (max-height: 799px) {
   .ad-slot-side {
     display: none !important;
   }
@@ -2253,16 +2365,22 @@ html, body {
 
 @media (max-width: 767px) {
   .ad-slot-bottom {
-    padding: 3px 8px 4px;
-    gap: 2px;
+    padding: 2px 8px 3px;
+    gap: 1px;
   }
   .ad-slot-bottom .ad-slot-header {
     max-width: 320px;
-    font-size: 8px;
+    font-size: 7.5px;
+    line-height: 1;
+  }
+  .ad-slot-bottom .ad-badge {
+    padding: 0 4px;
+    font-size: 7.5px;
   }
   .ad-slot-bottom .ad-unit-frame {
-    width: min(320px, calc(100vw - 16px));
-    height: 48px;
+    width: 320px;
+    height: 50px;
+    flex-shrink: 0;
   }
   .mock-ad-bottom {
     padding: 5px 10px;
@@ -2286,6 +2404,12 @@ html, body {
   }
 }
 
+@media (max-width: 767px) and (max-height: 740px) {
+  .ad-slot-bottom {
+    display: none !important;
+  }
+}
+
 @media (max-height: 600px) {
   .ad-slot-side,
   .ad-slot-bottom {
@@ -2295,10 +2419,23 @@ html, body {
 
 /* Responsive adjustments (tablet & phone viewports down to 360px width) */
 @media (max-height: 780px) {
-  .table-scene { transform: scale(0.86); margin-top: 64px; }
+  .table-camera { margin-top: 64px; }
+  .table-scene { transform: scale(0.86); }
 }
 @media (max-height: 660px) {
-  .table-scene { transform: scale(0.74); margin-top: 48px; }
+  .table-camera { margin-top: 48px; }
+  .table-scene { transform: scale(0.74); }
+}
+@media (max-width: 1120px) {
+  .top-nav {
+    justify-content: center;
+    padding: 8px 14px;
+    gap: 6px 12px;
+  }
+  .stats-bar {
+    justify-content: center;
+    gap: 6px 8px;
+  }
 }
 @media (max-width: 1060px) {
   .table-scene { transform: scale(0.82); }
@@ -2324,26 +2461,56 @@ html, body {
     font-size: 11px;
     padding: 3px 9px;
   }
+  .table-camera {
+    margin-top: 24px;
+  }
   .table-scene {
     transform: scale(0.46);
-    margin-top: 24px;
   }
   .player-pov-area {
     padding: 0 12px;
   }
+  .player-hand-wrapper {
+    gap: 5px;
+    margin-bottom: -14px;
+    transform: translateY(-4px);
+  }
   .player-cards-container .card {
-    width: 64px;
-    height: 92px;
+    width: 58px;
+    height: 82px;
   }
   .pots-window {
     left: 8px;
-    top: 8px;
+    top: 6px;
     width: min(350px, calc(100vw - 16px));
+  }
+  .pots-window-header {
+    padding: 4px 10px;
+  }
+  .pots-window-body {
+    padding: 2px 0;
+  }
+  .pots-window-cols,
+  .pots-row {
+    grid-template-columns: minmax(0, 1.45fr) minmax(36px, 0.52fr) minmax(44px, 0.62fr) minmax(52px, 0.72fr) minmax(44px, 0.62fr);
+    column-gap: 4px;
+    padding: 3px 8px;
+  }
+  .pots-window-cols {
+    font-size: 8px;
+    letter-spacing: 0.3px;
+  }
+  .pots-row {
+    font-size: 10.5px;
+  }
+  .hud-inner {
+    padding: 6px 10px;
+    gap: 6px;
   }
   .dialogue-panel {
     flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
+    gap: 4px;
+    padding: 6px 10px;
   }
   .speaker-identity {
     width: 100%;
@@ -2351,6 +2518,10 @@ html, body {
   }
   .dialogue-text {
     font-size: 12px;
+  }
+  .table-rules-cue {
+    font-size: 11px;
+    padding: 6px 12px;
   }
   .session-summary-grid {
     grid-template-columns: repeat(2, 1fr);
@@ -2362,8 +2533,8 @@ html, body {
   .actions-panel {
     flex-direction: column;
     align-items: stretch;
-    gap: 8px;
-    padding: 8px 10px;
+    gap: 6px;
+    padding: 6px 10px;
   }
   .action-prompt-title {
     font-size: 12px;
@@ -2384,9 +2555,11 @@ html, body {
   }
 }
 @media (max-width: 480px) {
+  .table-camera {
+    margin-top: 10px;
+  }
   .table-scene {
     transform: scale(0.33);
-    margin-top: 10px;
   }
   .brand {
     font-size: 12px;
@@ -2405,6 +2578,26 @@ html, body {
   }
 }
 
+/* Short portrait phones (e.g. 390x640): raise table and compact hand area so all 5 River community cards stay unobstructed */
+@media (max-width: 660px) and (max-height: 700px) {
+  .table-camera {
+    margin-top: -18px;
+  }
+  .player-hand-wrapper {
+    gap: 4px;
+    margin-bottom: -12px;
+    transform: none;
+  }
+  .player-cards-container .card {
+    width: 54px;
+    height: 74px;
+  }
+  .hand-label-banner {
+    font-size: 10.5px;
+    padding: 2px 10px;
+  }
+}
+
 /* Short viewports (e.g. 844x390 / 932x430 phone landscape): clear wall sign & ceiling chandelier */
 @media (max-height: 600px) {
   .casino-painting {
@@ -2418,7 +2611,11 @@ html, body {
 /* Short landscape viewports (e.g. 844x390 phone landscape) */
 @media (max-height: 520px) {
   .top-nav {
-    padding: 4px 12px;
+    padding: 4px 10px;
+    gap: 4px 8px;
+  }
+  .stats-bar {
+    gap: 4px 6px;
   }
   .brand {
     font-size: 12px;
@@ -2426,8 +2623,8 @@ html, body {
   }
   .nav-pill-btn,
   .stat-pill {
-    font-size: 11px;
-    padding: 2px 8px;
+    font-size: 10.5px;
+    padding: 2px 7px;
   }
   .icon-btn {
     width: 26px;
@@ -2449,6 +2646,11 @@ html, body {
   }
   .dialogue-text {
     font-size: 11px;
+    line-height: 1.25;
+  }
+  .table-rules-cue {
+    font-size: 10.5px;
+    padding: 4px 10px;
     line-height: 1.25;
   }
   .actions-panel {
@@ -2507,6 +2709,6 @@ html, body {
   .pots-window {
     top: 4px;
     left: 8px;
-    width: min(296px, calc(100vw - 16px));
+    width: min(368px, calc(100vw - 16px));
   }
 }

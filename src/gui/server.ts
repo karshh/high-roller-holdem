@@ -137,19 +137,71 @@ export interface PokerRequestHandlerOptions {
   getBoundPort?: () => number | null;
   /** Optional AdSense / mock ad configuration overrides. */
   adConfig?: AdConfigOptions;
+  /** Explicit public origin (e.g. "https://poker.example.com") for hosted deployments. */
+  publicOrigin?: string | null;
+}
+
+interface ParsedPublicOrigin {
+  origin: string;
+  host: string;
+}
+
+interface ValidatedHostAuthority {
+  authority: string;
+  origin: string;
+  isLoopback: boolean;
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+export function parsePublicOrigin(raw: string | null | undefined): ParsedPublicOrigin | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || CONTROL_OR_SPACE_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+    const hostname = parsed.hostname.toLowerCase();
+    if (!hostname || LOOPBACK_HOSTNAMES.has(hostname) || hostname.endsWith('.localhost')) {
+      return null;
+    }
+    return {
+      origin: parsed.origin.toLowerCase(),
+      host: parsed.host.toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function validateHostAuthority(
   hostHeader: string | undefined,
   boundPort: number | null,
-): string | null {
+  publicOrigin: ParsedPublicOrigin | null,
+): ValidatedHostAuthority | null {
   if (typeof hostHeader !== 'string' || hostHeader.length === 0) {
     return null;
   }
   const normalized = hostHeader.trim().toLowerCase();
+  if (publicOrigin && normalized === publicOrigin.host) {
+    return {
+      authority: publicOrigin.host,
+      origin: publicOrigin.origin,
+      isLoopback: false,
+    };
+  }
   if (boundPort !== null) {
     const expected = `${LOOPBACK_HOST}:${boundPort}`;
-    return normalized === expected ? expected : null;
+    if (normalized === expected) {
+      return {
+        authority: expected,
+        origin: `http://${expected}`,
+        isLoopback: true,
+      };
+    }
+    return null;
   }
   const match = LOOPBACK_AUTHORITY_RE.exec(normalized);
   if (!match) return null;
@@ -157,7 +209,11 @@ function validateHostAuthority(
   if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
     return null;
   }
-  return normalized;
+  return {
+    authority: normalized,
+    origin: `http://${normalized}`,
+    isLoopback: true,
+  };
 }
 
 function parseOriginFormTarget(rawUrl: string | undefined): URL | null {
@@ -239,11 +295,14 @@ export function createPokerRequestHandler(
   options: PokerRequestHandlerOptions = {},
 ): (req: http.IncomingMessage, res: http.ServerResponse) => void {
   return (req, res) => {
-    // 1. Validate Host header against configured loopback authority & actual bound port
-    //    before serving HTML, static assets, or API responses (blocks DNS rebinding).
+    // 1. Validate Host header against configured loopback authority & bound port (plus optional
+    //    explicit PUBLIC_ORIGIN for hosted deployments) before serving HTML, assets, or API responses.
     const boundPort = options.getBoundPort ? options.getBoundPort() : null;
-    const authority = validateHostAuthority(req.headers.host, boundPort);
-    if (!authority) {
+    const configuredPublicOrigin = parsePublicOrigin(
+      options.publicOrigin !== undefined ? options.publicOrigin : process.env['PUBLIC_ORIGIN'],
+    );
+    const validatedHost = validateHostAuthority(req.headers.host, boundPort, configuredPublicOrigin);
+    if (!validatedHost) {
       sendJson(res, 403, { error: 'Forbidden: invalid Host header.' });
       return;
     }
@@ -256,7 +315,7 @@ export function createPokerRequestHandler(
     }
 
     const pathname = parsedUrl.pathname;
-    const expectedOrigin = `http://${authority}`;
+    const expectedOrigin = validatedHost.origin;
 
     // 3. API endpoints (same-origin loopback only, no wildcard CORS)
     if (pathname.startsWith('/api/')) {
@@ -299,7 +358,7 @@ export function createPokerRequestHandler(
 
       // API: GET /api/ad-config
       if (req.method === 'GET' && pathname === '/api/ad-config') {
-        const resolved = resolveAdConfig(options.adConfig, process.env, true);
+        const resolved = resolveAdConfig(options.adConfig, process.env, validatedHost.isLoopback);
         sendJson(res, 200, {
           enabled: resolved.enabled,
           provider: resolved.provider,
@@ -411,7 +470,7 @@ export function createPokerRequestHandler(
     //    rejecting symlinks and outside targets, with clickjacking CSP on HTML.
     if (req.method === 'GET') {
       if (pathname === '/ads.txt') {
-        const resolved = resolveAdConfig(options.adConfig, process.env, true);
+        const resolved = resolveAdConfig(options.adConfig, process.env, validatedHost.isLoopback);
         if (resolved.adsTxtContent) {
           res.writeHead(200, {
             'Content-Type': 'text/plain; charset=utf-8',
@@ -469,10 +528,12 @@ export async function startServer(
   preferredPort = 3000,
   publicDir: string = findPublicDir(),
   engineOptions?: PokerGameEngineOptions,
+  serverOptions?: Omit<PokerRequestHandlerOptions, 'getBoundPort'>,
 ): Promise<PokerServerInstance> {
   const engine = new PokerGameEngine(engineOptions);
   let boundPort: number | null = null;
   const server = createPokerServer(engine, publicDir, {
+    ...serverOptions,
     getBoundPort: () => boundPort,
   });
 

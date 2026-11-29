@@ -26,6 +26,9 @@
         <button id="speed-toggle-btn" class="nav-pill-btn" title="Cycle opponent playback speed (1x / 2x / 4x)">
           ⚡ Speed: 1x
         </button>
+        <button type="button" id="camera-zoom-toggle-btn" class="nav-pill-btn active" aria-pressed="true" data-zoom-enabled="true" title="Disable opponent turn camera zoom (Z)">
+          🎥 Zoom: On
+        </button>
         <div class="stat-pill" id="stat-hand-pill">Hand: <span id="stat-hand-count">1</span></div>
         <div class="stat-pill" id="stat-position-pill">Pos: <strong id="stat-position">BTN</strong></div>
         <div class="stat-pill" id="stat-mode-pill">Difficulty: <span id="stat-difficulty">-</span></div>
@@ -35,10 +38,11 @@
       </div>
     </header>
 
-    <!-- Main Game Shell: 3D POV Table Viewport + Non-Intrusive Right-Side Ad Rail -->
+    <!-- Main Game Shell: Game Column (3D POV Viewport + Action HUD) + Non-Intrusive Right-Side Ad Rail -->
     <div class="game-shell">
-      <!-- 3D POV Casino Table Scene (Encapsulated Strictly Below Top Nav) -->
-      <main class="pov-viewport">
+      <div class="game-main-column">
+        <!-- 3D POV Casino Table Scene (Encapsulated Strictly Below Top Nav) -->
+        <main class="pov-viewport">
       <!-- Ceiling & Chandelier -->
       <div class="ceiling">
         <div class="chandelier">
@@ -74,7 +78,8 @@
         <div class="pots-window-cols">
           <span>Player</span>
           <span>In Pot</span>
-          <span>Won</span>
+          <span>Hand Payout</span>
+          <span>Session Winnings</span>
           <span>Stack</span>
         </div>
         <div class="pots-window-body" id="pots-window-body">
@@ -92,6 +97,9 @@
             </div>
             <div class="opponent-modal-counter" id="opponent-select-count">0 / 4 Selected</div>
           </div>
+          <div class="table-rules-cue" id="modal-rules-cue" role="note" aria-label="Table betting rules">
+            <strong>Fixed-Limit Rules:</strong> $5/$10 blinds • Fixed bets: $10 Pre-flop / $20 Flop / $30 Turn / $40 River • One bet or raise per street.
+          </div>
           <div class="opponent-picker-grid" id="opponent-picker-grid">
             <!-- 8 illustrated VIP character cards injected here -->
           </div>
@@ -107,8 +115,11 @@
 
       <div class="pov-perspective-container">
 
-        <!-- UNIFIED TABLE & SEATED CHARACTERS SCENE -->
-        <div class="table-scene">
+        <!-- CINEMATIC TURN CAMERA RIG (Zooms into each thinking opponent, zooms out after decision) -->
+        <div class="table-camera" id="table-camera" data-camera-state="idle" data-camera-zoom="1">
+
+          <!-- UNIFIED TABLE & SEATED CHARACTERS SCENE -->
+          <div class="table-scene">
 
           <!-- DEALER (Seated in Chair Behind Center Back of Table) -->
           <div class="character-container dealer-slot" id="dealer-container">
@@ -228,7 +239,7 @@
                 <!-- Center Table Logo -->
                 <div class="table-center-logo">
                   <div class="logo-text">TEXAS HOLD'EM</div>
-                  <div class="logo-sub">NO LIMIT CASINO LOUNGE</div>
+                  <div class="logo-sub">FIXED-LIMIT CASINO LOUNGE</div>
                 </div>
 
                 <!-- THE POT & CHIPS IN MIDDLE -->
@@ -259,7 +270,8 @@
             </div>
           </div>
 
-        </div><!-- /.table-scene -->
+          </div><!-- /.table-scene -->
+        </div><!-- /.table-camera -->
 
         <!-- PLAYER POV (Foreground: Cards in hand & Player Chips) -->
         <div class="player-pov-area">
@@ -283,7 +295,88 @@
       </div>
       </main>
 
-      <!-- Non-Intrusive Right-Side Skyscraper Ad Rail (Desktop >= 1280px, hidden on compact/mobile/landscape) -->
+      <!-- CINEMATIC DIALOGUE & ACTION HUD BAR (At Bottom) -->
+      <footer class="bottom-hud">
+        <div class="hud-inner">
+          <!-- Dialogue Box -->
+          <div class="dialogue-panel">
+            <div class="speaker-identity">
+              <div class="speaker-avatar-thumb" id="speaker-thumb">🤵</div>
+              <div class="speaker-meta">
+                <span class="speaker-badge" id="speaker-name">DEALER VINCENT</span>
+                <span class="street-status" id="hud-street-status">Street: Pre-flop</span>
+              </div>
+              <button type="button" class="log-toggle-btn" id="log-toggle-btn" aria-controls="history-drawer" aria-expanded="false" title="View Full Log">📜 Log</button>
+            </div>
+
+            <!-- Main Dialogue Text Display -->
+            <div class="dialogue-text-container">
+              <p class="dialogue-text" id="dialogue-main-text">
+                Welcome to the VIP High Roller Lounge. Shuffling deck...
+              </p>
+            </div>
+          </div>
+
+          <!-- Session Summary Panel (Appears on Cash Out / stage === 'game_over') -->
+          <div class="session-summary-panel" id="session-summary-panel" hidden aria-label="Cash Out Session Summary">
+            <div class="session-summary-header">
+              <span class="session-summary-badge">🏆 SESSION CASH-OUT SUMMARY</span>
+              <span class="session-summary-buyin" id="summary-total-buyin">Total Buy-In: $500</span>
+            </div>
+            <div class="session-summary-grid">
+              <div class="summary-stat-card" id="summary-card-hands">
+                <span class="summary-stat-label">Hands Played</span>
+                <span class="summary-stat-value" id="summary-hands-played">0</span>
+                <span class="summary-stat-sub" id="summary-hands-won">0 won</span>
+              </div>
+              <div class="summary-stat-card" id="summary-card-stack">
+                <span class="summary-stat-label">Final Stack</span>
+                <span class="summary-stat-value" id="summary-final-stack">$500</span>
+                <span class="summary-stat-sub" id="summary-starting-stack">Started at $500</span>
+              </div>
+              <div class="summary-stat-card" id="summary-card-rebuys">
+                <span class="summary-stat-label">Rebuys</span>
+                <span class="summary-stat-value" id="summary-rebuys">0 ($0)</span>
+                <span class="summary-stat-sub" id="summary-rebuys-sub">House rebuy credits</span>
+              </div>
+              <div class="summary-stat-card" id="summary-card-net">
+                <span class="summary-stat-label">Net Gain / Loss</span>
+                <span class="summary-stat-value net-even" id="summary-net-profit">$0</span>
+                <span class="summary-stat-sub" id="summary-net-sub">After rebuy credits</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Pre-Deal Fixed-Limit Rules Cue (Visible Before First Hand Is Dealt) -->
+          <div class="table-rules-cue hud-rules-cue" id="predeal-rules-cue" role="note" aria-label="Table betting rules">
+            <strong>Fixed-Limit Rules:</strong> $5/$10 blinds • Fixed bets: $10 Pre-flop / $20 Flop / $30 Turn / $40 River • One bet or raise per street.
+          </div>
+
+          <!-- Interactive Action Options (Appears when prompt is required) -->
+          <div class="actions-panel" id="actions-panel">
+            <div class="action-prompt-title" id="action-prompt-title">Your Action:</div>
+            <div class="action-buttons-group" id="action-buttons-group">
+              <!-- Dynamic prompt buttons injected here -->
+            </div>
+            <button type="button" class="game-btn btn-skip-playback" id="skip-playback-btn" title="Fast-forward remaining opponent turns (S)" hidden>
+              <span>⏭ Skip</span>
+              <span class="hotkey-pill">S</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Expandable Log History Modal / Drawer -->
+        <div class="history-drawer" id="history-drawer" role="region" aria-label="Game History and Lessons" aria-hidden="true" inert>
+          <div class="drawer-header">
+            <span>Game History & Lessons</span>
+            <button type="button" class="drawer-close" id="drawer-close" aria-label="Close Game History">&times;</button>
+          </div>
+          <div class="drawer-content" id="drawer-content"></div>
+        </div>
+      </footer>
+      </div><!-- /.game-main-column -->
+
+      <!-- Non-Intrusive Right-Side Skyscraper Ad Rail (Desktop >= 1280px wide & >= 800px tall) -->
       <aside
         id="ad-slot-side"
         class="ad-slot ad-slot-side"
@@ -294,86 +387,11 @@
       >
         <div class="ad-slot-header">
           <span class="ad-badge" id="ad-badge-side">AD • MOCK</span>
-          <span class="ad-dimensions">160×600</span>
+          <span class="ad-dimensions" id="ad-dimensions-side">160×600</span>
         </div>
         <div class="ad-unit-frame" id="ad-frame-side"></div>
       </aside>
     </div><!-- /.game-shell -->
-
-    <!-- CINEMATIC DIALOGUE & ACTION HUD BAR (At Bottom) -->
-    <footer class="bottom-hud">
-      <div class="hud-inner">
-        <!-- Dialogue Box -->
-        <div class="dialogue-panel">
-          <div class="speaker-identity">
-            <div class="speaker-avatar-thumb" id="speaker-thumb">🤵</div>
-            <div class="speaker-meta">
-              <span class="speaker-badge" id="speaker-name">DEALER VINCENT</span>
-              <span class="street-status" id="hud-street-status">Street: Pre-flop</span>
-            </div>
-            <button type="button" class="log-toggle-btn" id="log-toggle-btn" aria-controls="history-drawer" aria-expanded="false" title="View Full Log">📜 Log</button>
-          </div>
-
-          <!-- Main Dialogue Text Display -->
-          <div class="dialogue-text-container">
-            <p class="dialogue-text" id="dialogue-main-text">
-              Welcome to the VIP High Roller Lounge. Shuffling deck...
-            </p>
-          </div>
-        </div>
-
-        <!-- Session Summary Panel (Appears on Cash Out / stage === 'game_over') -->
-        <div class="session-summary-panel" id="session-summary-panel" hidden aria-label="Cash Out Session Summary">
-          <div class="session-summary-header">
-            <span class="session-summary-badge">🏆 SESSION CASH-OUT SUMMARY</span>
-            <span class="session-summary-buyin" id="summary-total-buyin">Total Buy-In: $500</span>
-          </div>
-          <div class="session-summary-grid">
-            <div class="summary-stat-card" id="summary-card-hands">
-              <span class="summary-stat-label">Hands Played</span>
-              <span class="summary-stat-value" id="summary-hands-played">0</span>
-              <span class="summary-stat-sub" id="summary-hands-won">0 won</span>
-            </div>
-            <div class="summary-stat-card" id="summary-card-stack">
-              <span class="summary-stat-label">Final Stack</span>
-              <span class="summary-stat-value" id="summary-final-stack">$500</span>
-              <span class="summary-stat-sub" id="summary-starting-stack">Started at $500</span>
-            </div>
-            <div class="summary-stat-card" id="summary-card-rebuys">
-              <span class="summary-stat-label">Rebuys</span>
-              <span class="summary-stat-value" id="summary-rebuys">0 ($0)</span>
-              <span class="summary-stat-sub" id="summary-rebuys-sub">House rebuy credits</span>
-            </div>
-            <div class="summary-stat-card" id="summary-card-net">
-              <span class="summary-stat-label">Net Gain / Loss</span>
-              <span class="summary-stat-value net-even" id="summary-net-profit">$0</span>
-              <span class="summary-stat-sub" id="summary-net-sub">After rebuy credits</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Interactive Action Options (Appears when prompt is required) -->
-        <div class="actions-panel" id="actions-panel">
-          <div class="action-prompt-title" id="action-prompt-title">Your Action:</div>
-          <div class="action-buttons-group" id="action-buttons-group">
-            <!-- Dynamic prompt buttons injected here -->
-          </div>
-          <button type="button" class="game-btn btn-skip-playback" id="skip-playback-btn" title="Fast-forward remaining opponent turns (S)" hidden>
-            <span>⏭ Skip</span>
-            <span class="hotkey-pill">S</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Expandable Log History Modal / Drawer -->
-      <div class="history-drawer" id="history-drawer" role="region" aria-label="Game History and Lessons" aria-hidden="true" inert>
-        <div class="drawer-header">
-          <span>Game History & Lessons</span>
-          <button type="button" class="drawer-close" id="drawer-close" aria-label="Close Game History">&times;</button>
-        </div>
-        <div class="drawer-content" id="drawer-content"></div>
-      </div>
-    </footer>
 
     <!-- Non-Intrusive Bottom Leaderboard / Mobile Banner Ad Slot (Strictly Below Action HUD) -->
     <section
@@ -386,7 +404,7 @@
     >
       <div class="ad-slot-header">
         <span class="ad-badge" id="ad-badge-bottom">AD • MOCK</span>
-        <span class="ad-dimensions">728×90</span>
+        <span class="ad-dimensions" id="ad-dimensions-bottom">728×90</span>
       </div>
       <div class="ad-unit-frame" id="ad-frame-bottom"></div>
     </section>

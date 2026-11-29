@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
 import { Card } from '../src/card.js';
-import { startServer, type PokerServerInstance } from '../src/gui/server.js';
+import {
+  startServer,
+  type PokerRequestHandlerOptions,
+  type PokerServerInstance,
+} from '../src/gui/server.js';
 import type { PokerGameEngineOptions, SerializedGameState } from '../src/gui/engine.js';
 
 const REQUIRE_PLAYWRIGHT = process.env['REQUIRE_PLAYWRIGHT'] === '1';
@@ -370,6 +374,52 @@ test('e2e (HTTP): static asset handler rejects symlinked files pointing outside 
   }
 });
 
+test('e2e (HTTP): configured publicOrigin serves live AdSense over real TCP while loopback stays mock-only', async () => {
+  const instance = await startServer(0, undefined, undefined, {
+    publicOrigin: 'https://poker.example.com',
+    adConfig: {
+      clientId: 'ca-pub-1234567890123456',
+      slotSide: '1111111111',
+      slotBottom: '2222222222',
+      adsTxtContent: 'google.com, pub-1234567890123456, DIRECT, f08c47fec0942fa0',
+    },
+  });
+  try {
+    const hostedCfg = await sendRawHttpRequest({
+      port: instance.port,
+      method: 'GET',
+      path: '/api/ad-config',
+      headers: { Host: 'poker.example.com' },
+    });
+    assert.equal(hostedCfg.statusCode, 200);
+    assert.deepEqual(JSON.parse(hostedCfg.body), {
+      enabled: true,
+      provider: 'adsense',
+      clientId: 'ca-pub-1234567890123456',
+      slots: { side: '1111111111', bottom: '2222222222' },
+    });
+
+    const loopbackCfg = await sendRawHttpRequest({
+      port: instance.port,
+      method: 'GET',
+      path: '/api/ad-config',
+      headers: { Host: `127.0.0.1:${instance.port}` },
+    });
+    assert.equal(loopbackCfg.statusCode, 200);
+    assert.equal((JSON.parse(loopbackCfg.body) as { provider: string }).provider, 'mock');
+
+    const localhostRejected = await sendRawHttpRequest({
+      port: instance.port,
+      method: 'GET',
+      path: '/api/ad-config',
+      headers: { Host: `localhost:${instance.port}` },
+    });
+    assert.equal(localhostRejected.statusCode, 403);
+  } finally {
+    await instance.close();
+  }
+});
+
 // ============================================================================
 // PART 2: HEADLESS PLAYWRIGHT CHROMIUM BROWSER E2E TESTS
 // ============================================================================
@@ -393,9 +443,12 @@ test(
         turnSpeed?: number;
         viewport?: { width: number; height: number };
         engineOptions?: PokerGameEngineOptions;
+        serverOptions?: Omit<PokerRequestHandlerOptions, 'getBoundPort'>;
+        initialPath?: string;
+        beforeNavigate?: (page: Page) => Promise<void>;
       } = {},
     ): Promise<void> {
-      const instance = await startServer(0, undefined, options.engineOptions);
+      const instance = await startServer(0, undefined, options.engineOptions, options.serverOptions);
       const baseUrl = `http://127.0.0.1:${instance.port}`;
       const context = await browser.newContext({
         viewport: options.viewport ?? { width: 1366, height: 860 },
@@ -417,8 +470,12 @@ test(
         }, options.turnSpeed);
       }
 
+      if (options.beforeNavigate) {
+        await options.beforeNavigate(page);
+      }
+
       try {
-        await page.goto(baseUrl, { waitUntil: 'networkidle' });
+        await page.goto(`${baseUrl}${options.initialPath ?? '/'}`, { waitUntil: 'networkidle' });
         await fn({ page, baseUrl, instance, consoleErrors, pageErrors });
         assert.deepEqual(pageErrors, [], `Unexpected uncaught page errors: ${pageErrors.join('; ')}`);
         assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
@@ -1951,7 +2008,7 @@ test(
                     `Position badge ${row.pillText} for ${row.labelText} too narrow/clipped: width=${row.pillRect.width}`,
                   );
 
-                  assert.equal(row.vals.length, 3, `Expected 3 numeric columns for ${row.labelText}`);
+                  assert.equal(row.vals.length, 4, `Expected 4 numeric columns for ${row.labelText}`);
                   let prevRight = row.cellRect.right;
                   for (const val of row.vals) {
                     assert.ok(
@@ -1970,6 +2027,27 @@ test(
                   }
                 }
                 assert.deepEqual([...seenPositions].sort(), ['BB', 'BTN', 'CO', 'SB', 'UTG']);
+
+                const headerOverflow = await page.evaluate(() => {
+                  return Array.from(document.querySelectorAll('#pots-window .pots-window-cols span')).map((el) => {
+                    const h = el as HTMLElement;
+                    return {
+                      text: h.textContent?.trim() || '',
+                      scrollWidth: h.scrollWidth,
+                      clientWidth: h.clientWidth,
+                    };
+                  });
+                });
+                assert.deepEqual(
+                  headerOverflow.map((h) => h.text),
+                  ['Player', 'In Pot', 'Hand Payout', 'Session Winnings', 'Stack'],
+                );
+                for (const col of headerOverflow) {
+                  assert.ok(
+                    col.scrollWidth <= col.clientWidth + 1,
+                    `Table Pots header "${col.text}" overflows at ${vp.width}px: scrollWidth=${col.scrollWidth}, clientWidth=${col.clientWidth}`,
+                  );
+                }
               },
               {
                 turnSpeed: 0.02,
@@ -2911,9 +2989,1330 @@ test(
       });
 
       // ----------------------------------------------------------------------
-      // TEST 23: Non-Intrusive Side & Bottom Localhost Mock Ads (Desktop, Mobile, Short Landscape & ?ads=off)
+      // TEST 16: Issue #22 — Hand Rank Updates Immediately During New-Hand & Street Playback
       // ----------------------------------------------------------------------
-      await t.test('localhost renders distinct non-overlapping side & bottom mock ads and collapses cleanly on small viewports', async () => {
+      await t.test('hand rank updates immediately on new-hand deal and street transitions during opponent playback, matching Skip final rank', async () => {
+        let handIdx = 0;
+        const deckFactory = () => {
+          handIdx += 1;
+          if (handIdx === 1) {
+            const cards = [
+              new Card('♥', 'A'), new Card('♥', '2'), // Player: Straight (wins Hand 1)
+              new Card('♣', '9'), new Card('♦', '8'),
+              new Card('♠', 'J'), new Card('♣', '6'),
+              new Card('♦', 'Q'), new Card('♣', '10'),
+              new Card('♠', '8'), new Card('♦', '7'),
+              new Card('♠', '3'), new Card('♦', '4'), new Card('♣', '5'), // Flop -> Straight
+              new Card('♠', '9'), // Turn
+              new Card('♣', 'K'), // River
+            ];
+            return { draw: () => cards.shift()! };
+          }
+          const cards = [
+            new Card('♦', 'K'), new Card('♣', '7'), // Player: High Card K -> One pair on Flop -> Two pair on Turn
+            new Card('♠', 'Q'), new Card('♦', '9'),
+            new Card('♥', 'J'), new Card('♣', '8'),
+            new Card('♠', '10'), new Card('♥', '9'),
+            new Card('♦', 'J'), new Card('♠', '8'),
+            new Card('♦', '7'), new Card('♣', '6'), new Card('♠', '4'), // Flop -> One pair
+            new Card('♠', 'K'), // Turn -> Two pair
+            new Card('♥', '2'), // River
+          ];
+          return { draw: () => cards.shift()! };
+        };
+
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('.opponent-pick-card[data-opp-id="reginald"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="buck"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="elon"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="tony"]').click();
+            await page.locator('#btn-confirm-opponents').click();
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            // Play Hand 1 to Showdown where Player wins with a Straight
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await waitForPromptReady(page, 'Flop');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'Turn');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'River');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'Play another hand?');
+            assert.match((await page.locator('#player-hand-rank').textContent())?.trim() || '', /^Your Hand: Straight/);
+
+            // Observe #player-hand-rank during Hand 2 opening preflop playback (BTN rotates -> tony acts before player)
+            await page.evaluate(() => {
+              const snaps: Array<{ banner: string; boardCount: number; rank: string; thinkingId: string }> = [];
+              (window as unknown as { __RANK_SNAPS__: typeof snaps }).__RANK_SNAPS__ = snaps;
+              const timer = setInterval(() => {
+                const thinking = document.querySelector('.character-container.is-thinking');
+                if (thinking) {
+                  snaps.push({
+                    banner: document.getElementById('street-banner')?.textContent?.trim() || '',
+                    boardCount: document.querySelectorAll('#community-cards-container .card').length,
+                    rank: document.getElementById('player-hand-rank')?.textContent?.trim() || '',
+                    thinkingId: thinking.getAttribute('data-opp-id') || '',
+                  });
+                }
+              }, 25);
+              (window as unknown as { __RANK_TIMER__: ReturnType<typeof setInterval> }).__RANK_TIMER__ = timer;
+            });
+
+            await page.locator('#action-buttons-group button[data-choice-id="yes"]').click();
+            await page.waitForSelector('.character-container.is-thinking', { timeout: 5000 });
+            await waitForPromptReady(page, 'Pre-flop');
+
+            const preflopSnaps = await page.evaluate(() => {
+              clearInterval((window as unknown as { __RANK_TIMER__: ReturnType<typeof setInterval> }).__RANK_TIMER__);
+              return (
+                window as unknown as {
+                  __RANK_SNAPS__: Array<{ banner: string; boardCount: number; rank: string; thinkingId: string }>;
+                }
+              ).__RANK_SNAPS__;
+            });
+            assert.ok(preflopSnaps.length > 0, 'Expected to observe preflop opponent playback on Hand 2');
+            for (const snap of preflopSnaps) {
+              assert.equal(snap.boardCount, 0);
+              assert.equal(
+                snap.rank,
+                'Your Hand: High Card K',
+                `Preflop playback rank must immediately show High Card K (not previous hand Straight), saw: ${snap.rank}`,
+              );
+            }
+
+            // Call Pre-flop -> watch Flop dealing and Flop opponent playback before player's Flop prompt returns
+            await page.evaluate(() => {
+              const snaps: Array<{ banner: string; boardCount: number; rank: string; thinkingId: string }> = [];
+              (window as unknown as { __FLOP_RANK_SNAPS__: typeof snaps }).__FLOP_RANK_SNAPS__ = snaps;
+              const timer = setInterval(() => {
+                const thinking = document.querySelector('.character-container.is-thinking');
+                if (thinking) {
+                  snaps.push({
+                    banner: document.getElementById('street-banner')?.textContent?.trim() || '',
+                    boardCount: document.querySelectorAll('#community-cards-container .card').length,
+                    rank: document.getElementById('player-hand-rank')?.textContent?.trim() || '',
+                    thinkingId: thinking.getAttribute('data-opp-id') || '',
+                  });
+                }
+              }, 25);
+              (window as unknown as { __FLOP_RANK_TIMER__: ReturnType<typeof setInterval> }).__FLOP_RANK_TIMER__ = timer;
+            });
+
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await waitForPromptReady(page, 'Flop');
+
+            const flopPlaybackSnaps = await page.evaluate(() => {
+              clearInterval((window as unknown as { __FLOP_RANK_TIMER__: ReturnType<typeof setInterval> }).__FLOP_RANK_TIMER__);
+              return (
+                window as unknown as {
+                  __FLOP_RANK_SNAPS__: Array<{ banner: string; boardCount: number; rank: string; thinkingId: string }>;
+                }
+              ).__FLOP_RANK_SNAPS__;
+            });
+            const preflopAfterCall = flopPlaybackSnaps.filter((s) => s.boardCount === 0);
+            const flopDuringPlayback = flopPlaybackSnaps.filter((s) => s.boardCount === 3);
+            assert.ok(flopDuringPlayback.length > 0, 'Expected Flop opponent thinking snapshots during playback');
+            for (const snap of preflopAfterCall) {
+              assert.equal(
+                snap.rank,
+                'Your Hand: High Card K',
+                `Rank must not spoil Flop category before Flop cards appear, saw: ${snap.rank}`,
+              );
+            }
+            for (const snap of flopDuringPlayback) {
+              assert.equal(snap.banner, 'FLOP');
+              assert.equal(
+                snap.rank,
+                'Your Hand: One pair',
+                `Flop playback rank must immediately update to One pair when Flop cards deal, saw: ${snap.rank}`,
+              );
+            }
+            assert.equal((await page.locator('#player-hand-rank').textContent())?.trim(), 'Your Hand: One pair');
+
+            // Check Flop -> Turn deals K♠ (Two pair) -> use Skip during Turn playback and verify final rank matches
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            const skipBtn = page.locator('#skip-playback-btn');
+            await skipBtn.waitFor({ state: 'visible', timeout: 3000 });
+            await skipBtn.click();
+            await waitForPromptReady(page, 'Turn');
+            assert.equal((await page.locator('#player-hand-rank').textContent())?.trim(), 'Your Hand: Two pair');
+          },
+          {
+            turnSpeed: 0.2,
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+              deckFactory,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 17: Issue #26 — Escape Closes Game History Directly From Focused Log Trigger
+      // ----------------------------------------------------------------------
+      await t.test('Escape closes Game History immediately from focused Log button while preserving Table Pots and opponent picker Escape behavior', async () => {
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('#btn-random-opponents').click();
+            await page.waitForSelector('dialog#opponent-modal-overlay', { state: 'hidden' });
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            // 1. Focus #log-toggle-btn, open Game History via Enter (without tabbing inside), and press Escape
+            await page.locator('#log-toggle-btn').focus();
+            await page.keyboard.press('Enter');
+            const openedFromTrigger = await page.evaluate(() => {
+              const drawer = document.getElementById('history-drawer') as HTMLElement;
+              const logBtn = document.getElementById('log-toggle-btn') as HTMLButtonElement;
+              return {
+                activeId: document.activeElement?.id || '',
+                open: drawer.classList.contains('open'),
+                inert: drawer.inert,
+                ariaHidden: drawer.getAttribute('aria-hidden'),
+                expanded: logBtn.getAttribute('aria-expanded'),
+              };
+            });
+            assert.equal(openedFromTrigger.activeId, 'log-toggle-btn');
+            assert.equal(openedFromTrigger.open, true);
+            assert.equal(openedFromTrigger.inert, false);
+            assert.equal(openedFromTrigger.ariaHidden, 'false');
+            assert.equal(openedFromTrigger.expanded, 'true');
+
+            await page.keyboard.press('Escape');
+            const closedFromTrigger = await page.evaluate(() => {
+              const drawer = document.getElementById('history-drawer') as HTMLElement;
+              const logBtn = document.getElementById('log-toggle-btn') as HTMLButtonElement;
+              const pots = document.getElementById('pots-window') as HTMLElement;
+              return {
+                activeId: document.activeElement?.id || '',
+                open: drawer.classList.contains('open'),
+                inert: drawer.inert,
+                ariaHidden: drawer.getAttribute('aria-hidden'),
+                expanded: logBtn.getAttribute('aria-expanded'),
+                potsStillOpen: pots.classList.contains('open'),
+              };
+            });
+            assert.equal(closedFromTrigger.open, false, 'Escape from focused Log button must close Game History');
+            assert.equal(closedFromTrigger.inert, true);
+            assert.equal(closedFromTrigger.ariaHidden, 'true');
+            assert.equal(closedFromTrigger.expanded, 'false');
+            assert.equal(closedFromTrigger.activeId, 'log-toggle-btn');
+            assert.equal(closedFromTrigger.potsStillOpen, true, 'Closing Game History must leave Table Pots open');
+
+            // 2. Open via click on #log-toggle-btn and press Escape immediately without tabbing into drawer
+            await page.locator('#log-toggle-btn').click();
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => el.classList.contains('open')), true);
+            await page.keyboard.press('Escape');
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => el.classList.contains('open')), false);
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => (el as HTMLElement).inert), true);
+            assert.equal(await page.locator('#log-toggle-btn').getAttribute('aria-expanded'), 'false');
+
+            // 3. When BOTH Table Pots and Game History are open:
+            //    - Pressing Escape from inside Table Pots closes Table Pots (focus -> #pots-toggle-btn) and leaves Game History open
+            //    - Pressing Escape from inside Game History then closes Game History and returns focus to #log-toggle-btn
+            await page.locator('#log-toggle-btn').click();
+            assert.equal(await page.locator('#pots-window').evaluate((el) => el.classList.contains('open')), true);
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => el.classList.contains('open')), true);
+
+            await page.locator('#pots-window-close').focus();
+            await page.keyboard.press('Escape');
+            assert.equal(await page.locator('#pots-window').evaluate((el) => el.classList.contains('open')), false);
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => el.classList.contains('open')), true);
+            assert.equal(await page.evaluate(() => document.activeElement?.id), 'pots-toggle-btn');
+
+            await page.locator('#drawer-close').focus();
+            await page.keyboard.press('Escape');
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => el.classList.contains('open')), false);
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => (el as HTMLElement).inert), true);
+            assert.equal(await page.evaluate(() => document.activeElement?.id), 'log-toggle-btn');
+
+            // 4. Between hands: when opponent picker dialog is open alongside Game History, Escape dismisses the dialog first
+            await page.locator('#action-buttons-group button[data-choice-id="fold"]').click();
+            await waitForPromptReady(page, 'Play another hand?');
+            await page.locator('#log-toggle-btn').click();
+            await page.locator('#pick-opponents-btn').click();
+            await page.waitForSelector('dialog#opponent-modal-overlay[open]');
+            await page.keyboard.press('Escape');
+            await page.waitForSelector('dialog#opponent-modal-overlay', { state: 'hidden' });
+            assert.equal(await page.locator('#history-drawer').evaluate((el) => el.classList.contains('open')), true);
+          },
+          { turnSpeed: 0.02 },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 16: Issue #23 — Showdown Badges & Controls Clear Immediately on Next Hand
+      // ----------------------------------------------------------------------
+      await t.test('next-hand transition clears showdown badges and replaces showdown buttons during opening opponent playback, Skip, and player-first paths', async () => {
+        const makeHandDeck = () => {
+          const cards = [
+            new Card('♣', '7'), new Card('♦', '4'), // Player
+            new Card('♣', '2'), new Card('♦', '5'), // Seat 1: Reginald (weak -> folds on hard)
+            new Card('♣', '9'), new Card('♦', '8'), // Seat 2: Buck (checks & wins Hand 1 with One pair of 9s)
+            new Card('♥', '2'), new Card('♣', '5'), // Seat 3: Elon (weak -> folds on hard)
+            new Card('♦', '2'), new Card('♠', '5'), // Seat 4: Tony (weak -> folds on hard)
+            new Card('♠', '9'), new Card('♦', '6'), new Card('♠', '3'), // Flop -> Buck pairs 9
+            new Card('♣', 'Q'), // Turn
+            new Card('♥', '2'), // River
+          ];
+          return { draw: () => cards.shift()! };
+        };
+
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('.opponent-pick-card[data-opp-id="reginald"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="buck"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="elon"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="tony"]').click();
+            await page.locator('#btn-confirm-opponents').click();
+            await page.locator('#action-buttons-group button', { hasText: 'Hard' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            // Hand 1 -> Buck wins with One pair; Reginald/Elon/Tony have Folded badges
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await waitForPromptReady(page, 'Flop');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'Turn');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'River');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'Play another hand?');
+
+            assert.match((await page.locator('#opp-action-buck').textContent())?.trim() || '', /^Wins/);
+            assert.equal((await page.locator('#opp-action-reginald').textContent())?.trim(), 'Folded');
+            assert.equal(await page.locator('#action-buttons-group button[data-choice-id="yes"]').count(), 1);
+            assert.equal(await page.locator('#action-buttons-group button[data-choice-id="no"]').count(), 1);
+
+            // Click Play Again -> Hand 2 (BTN=reginald, SB=buck, BB=elon, UTG=tony acts first before Player CO)
+            await page.locator('#action-buttons-group button[data-choice-id="yes"]').click();
+            await page.waitForSelector('.character-container.is-thinking', { timeout: 5000 });
+
+            // Assert BEFORE playback ends: stale showdown badges & buttons are gone while Skip is available
+            const duringPlayback = await page.evaluate(() => {
+              const badges: Record<string, string> = {};
+              for (const id of ['reginald', 'buck', 'elon', 'tony']) {
+                badges[id] = document.getElementById(`opp-action-${id}`)?.textContent?.trim() || '';
+              }
+              const actionBtnIds = Array.from(document.querySelectorAll('#action-buttons-group button')).map(
+                (btn) => btn.getAttribute('data-choice-id') || '',
+              );
+              const skipBtn = document.getElementById('skip-playback-btn') as HTMLButtonElement | null;
+              return {
+                badges,
+                actionBtnIds,
+                promptTitle: document.getElementById('action-prompt-title')?.textContent?.trim() || '',
+                skipVisible: Boolean(skipBtn && !skipBtn.hidden && !skipBtn.disabled),
+              };
+            });
+
+            assert.equal(
+              /wins|tie|folded/i.test(duringPlayback.badges['buck'] || ''),
+              false,
+              `Buck's previous-hand Wins badge must clear on Hand 2 playback, saw: ${duringPlayback.badges['buck']}`,
+            );
+            assert.equal(
+              /folded/i.test(duringPlayback.badges['reginald'] || ''),
+              false,
+              `Reginald's previous-hand Folded badge must clear on Hand 2 playback, saw: ${duringPlayback.badges['reginald']}`,
+            );
+            assert.deepEqual(
+              duringPlayback.actionBtnIds,
+              [],
+              `Old showdown buttons must be cleared during Hand 2 playback, saw: ${JSON.stringify(duringPlayback.actionBtnIds)}`,
+            );
+            assert.equal(duringPlayback.skipVisible, true, 'Skip button must remain visible and enabled during playback');
+
+            // Normal playback completes -> legal Hand 2 Pre-flop controls appear
+            await waitForPromptReady(page, 'Pre-flop');
+            const hand2Choices = await page.evaluate(() =>
+              Array.from(document.querySelectorAll('#action-buttons-group button:not(:disabled)')).map(
+                (b) => b.getAttribute('data-choice-id') || '',
+              ),
+            );
+            assert.deepEqual(hand2Choices, ['call', 'bet', 'fold']);
+
+            // Finish Hand 2 by folding -> Hand 3 (BTN=buck, SB=elon, BB=tony, UTG=You -> player-first path!)
+            await page.locator('#action-buttons-group button[data-choice-id="fold"]').click();
+            await waitForPromptReady(page, 'Play another hand?');
+            await page.locator('#action-buttons-group button[data-choice-id="yes"]').click();
+            await waitForPromptReady(page, 'Pre-flop (UTG)');
+
+            const hand3Choices = await page.evaluate(() =>
+              Array.from(document.querySelectorAll('#action-buttons-group button:not(:disabled)')).map(
+                (b) => b.getAttribute('data-choice-id') || '',
+              ),
+            );
+            assert.deepEqual(hand3Choices, ['call', 'bet', 'fold']);
+
+            // Finish Hand 3 by folding -> Hand 4 (BTN=elon, SB=tony, BB=You, UTG=reginald acts first) -> test Skip fast-forward path
+            await page.locator('#action-buttons-group button[data-choice-id="fold"]').click();
+            await waitForPromptReady(page, 'Play another hand?');
+            await page.locator('#action-buttons-group button[data-choice-id="yes"]').click();
+            const skipBtn = page.locator('#skip-playback-btn');
+            await skipBtn.waitFor({ state: 'visible', timeout: 3000 });
+            // Verify showdown buttons already cleared before clicking Skip
+            assert.equal(await page.locator('#action-buttons-group button[data-choice-id="yes"]').count(), 0);
+            await skipBtn.click();
+            await waitForPromptReady(page, 'Pre-flop • BB');
+            const hand4Choices = await page.evaluate(() =>
+              Array.from(document.querySelectorAll('#action-buttons-group button:not(:disabled)')).map(
+                (b) => b.getAttribute('data-choice-id') || '',
+              ),
+            );
+            assert.deepEqual(hand4Choices, ['check', 'bet', 'fold']);
+          },
+          {
+            turnSpeed: 0.25,
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.99,
+              deckFactory: makeHandDeck,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 17: Issue #23 Follow-Up — Table Pots Keeps Pre-Settlement Won Totals During Final Opponent Playback
+      // ----------------------------------------------------------------------
+      await t.test('Table Pots keeps pre-settlement Won totals while final River opponent is thinking and updates together at showdown', async () => {
+        const makeRiverSplitDeck = () => {
+          const cards = [
+            new Card('♥', 'A'), new Card('♥', '2'), // Player (BTN): 5-high Straight
+            new Card('♥', '3'), new Card('♣', '4'), // Seat 1: Reginald (SB -> folds $5 dead)
+            new Card('♠', '2'), new Card('♥', '4'), // Seat 2: Mei-Ling (BB -> acts after Player calls $40 on River!)
+            new Card('♣', '5'), new Card('♣', '2'), // Seat 3: Elon (UTG -> calls $10, bets $40 on River)
+            new Card('♦', '2'), new Card('♠', '5'), // Seat 4: Buck (CO -> folds)
+            new Card('♠', '3'), new Card('♣', '10'), new Card('♦', '5'),
+            new Card('♠', 'A'),
+            new Card('♦', '4'),
+          ];
+          return { draw: () => cards.shift()! };
+        };
+
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('.opponent-pick-card[data-opp-id="reginald"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="meiling"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="elon"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="buck"]').click();
+            await page.locator('#btn-confirm-opponents').click();
+            await page.locator('#action-buttons-group button', { hasText: 'Hard' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await waitForPromptReady(page, 'Flop');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'Turn');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'River');
+
+            // Observe Table Pots while Mei-Ling is still thinking after Player calls $40 on the River
+            await page.evaluate(() => {
+              const snaps: Array<{ thinkingId: string; playerWon: string; playerStack: string; meiWon: string }> = [];
+              (window as unknown as { __RIVER_POTS_SNAPS__: typeof snaps }).__RIVER_POTS_SNAPS__ = snaps;
+              const timer = setInterval(() => {
+                const thinking = document.querySelector('.character-container.is-thinking');
+                if (thinking) {
+                  const playerRow = document.querySelector('#pots-window-body .pots-row[data-seat-id="player"]');
+                  const meiRow = document.querySelector('#pots-window-body .pots-row[data-seat-id="meiling"]');
+                  snaps.push({
+                    thinkingId: thinking.getAttribute('data-opp-id') || '',
+                    playerWon: playerRow?.querySelector('.pots-val.won')?.textContent?.trim() || '',
+                    playerStack: playerRow?.querySelector('.pots-val.stack')?.textContent?.trim() || '',
+                    meiWon: meiRow?.querySelector('.pots-val.won')?.textContent?.trim() || '',
+                  });
+                }
+              }, 25);
+              (window as unknown as { __RIVER_POTS_TIMER__: ReturnType<typeof setInterval> }).__RIVER_POTS_TIMER__ = timer;
+            });
+
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await page.waitForSelector('.character-container.is-thinking[data-opp-id="meiling"]', { timeout: 5000 });
+            await waitForPromptReady(page, 'Play another hand?');
+
+            const thinkingSnaps = await page.evaluate(() => {
+              clearInterval((window as unknown as { __RIVER_POTS_TIMER__: ReturnType<typeof setInterval> }).__RIVER_POTS_TIMER__);
+              return (
+                window as unknown as {
+                  __RIVER_POTS_SNAPS__: Array<{ thinkingId: string; playerWon: string; playerStack: string; meiWon: string }>;
+                }
+              ).__RIVER_POTS_SNAPS__;
+            });
+
+            assert.ok(thinkingSnaps.length > 0, 'Expected to observe Mei-Ling thinking after Player called $40 on River');
+            for (const snap of thinkingSnaps) {
+              assert.equal(snap.thinkingId, 'meiling');
+              assert.equal(snap.playerWon, '$0', `Player Won must stay $0 while Mei-Ling is still thinking, saw: ${snap.playerWon}`);
+              assert.equal(snap.playerStack, '$450', `Player stack must stay $450 while Mei-Ling is still thinking, saw: ${snap.playerStack}`);
+              assert.equal(snap.meiWon, '$0', `Mei-Ling Won must stay $0 while still thinking, saw: ${snap.meiWon}`);
+            }
+
+            // Once showdown renders, Won and Stack update together
+            const settled = await page.evaluate(() => {
+              const playerRow = document.querySelector('#pots-window-body .pots-row[data-seat-id="player"]');
+              const meiRow = document.querySelector('#pots-window-body .pots-row[data-seat-id="meiling"]');
+              return {
+                playerWon: playerRow?.querySelector('.pots-val.won')?.textContent?.trim() || '',
+                playerStack: playerRow?.querySelector('.pots-val.stack')?.textContent?.trim() || '',
+                meiWon: meiRow?.querySelector('.pots-val.won')?.textContent?.trim() || '',
+              };
+            });
+            assert.equal(settled.playerWon, '$51');
+            assert.equal(settled.playerStack, '$501');
+            assert.equal(settled.meiWon, '$52');
+          },
+          {
+            turnSpeed: 0.25,
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.99,
+              deckFactory: makeRiverSplitDeck,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 18: Issue #27 — Fixed-Limit Felt Copy & Pre-Deal Rules Cue at Desktop and Narrow Widths
+      // ----------------------------------------------------------------------
+      for (const vp of [
+        { width: 1280, height: 800 },
+        { width: 360, height: 740 },
+      ]) {
+        await t.test(
+          `felt copy and pre-deal fixed-limit rules cue are accurate and visible at ${vp.width}x${vp.height}`,
+          async () => {
+            await withGamePage(
+              async ({ page }) => {
+                // 1. Felt subtitle reflects Fixed-Limit rules (never "NO LIMIT")
+                const feltSub = (await page.locator('.table-center-logo .logo-sub').textContent())?.trim() || '';
+                assert.equal(feltSub, 'FIXED-LIMIT CASINO LOUNGE');
+                assert.doesNotMatch(feltSub, /NO LIMIT/i);
+
+                // 2. Opponent picker dialog shows the fixed-limit rules cue before the first deal
+                const modalCue = await page.evaluate(() => {
+                  const el = document.getElementById('modal-rules-cue');
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  return {
+                    text: el.textContent?.trim() || '',
+                    visible: r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden',
+                    left: r.left,
+                    right: r.right,
+                    vw: window.innerWidth,
+                  };
+                });
+                assert.ok(modalCue && modalCue.visible, `Expected #modal-rules-cue visible at ${vp.width}x${vp.height}`);
+                assert.ok(modalCue.left >= 0 && modalCue.right <= modalCue.vw + 1);
+                assert.match(modalCue.text, /\$5\/\$10 blinds/);
+                assert.match(modalCue.text, /\$10 Pre-flop \/ \$20 Flop \/ \$30 Turn \/ \$40 River/);
+                assert.match(modalCue.text, /One bet or raise per street/);
+
+                // 3. After choosing opponents (select_mode, still before first deal), #predeal-rules-cue is visible and unclipped
+                await page.locator('#btn-random-opponents').click();
+                await page.waitForSelector('dialog#opponent-modal-overlay', { state: 'hidden' });
+                await waitForPromptReady(page, 'Choose table difficulty:');
+
+                const predealCue = await page.evaluate(() => {
+                  const el = document.getElementById('predeal-rules-cue');
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  return {
+                    text: el.textContent?.trim() || '',
+                    hidden: el.hidden,
+                    visible: r.width > 0 && r.height > 0,
+                    left: r.left,
+                    right: r.right,
+                    vw: window.innerWidth,
+                  };
+                });
+                assert.ok(predealCue && !predealCue.hidden && predealCue.visible);
+                assert.ok(predealCue.left >= 0 && predealCue.right <= predealCue.vw + 1);
+                assert.match(predealCue.text, /\$5\/\$10 blinds/);
+                assert.match(predealCue.text, /\$10 Pre-flop \/ \$20 Flop \/ \$30 Turn \/ \$40 River/);
+                assert.match(predealCue.text, /One bet or raise per street/);
+
+                // 4. Once Hand 1 is dealt, #predeal-rules-cue hides cleanly
+                await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+                await waitForPromptReady(page, 'Pre-flop');
+                assert.equal(await page.locator('#predeal-rules-cue').isHidden(), true);
+              },
+              {
+                turnSpeed: 0.02,
+                viewport: vp,
+                engineOptions: { random: () => 0.5 },
+              },
+            );
+          },
+        );
+      }
+
+      // ----------------------------------------------------------------------
+      // TEST 19: Issue #25 — Current-Hand Payouts Shown Separately From Session Winnings
+      // ----------------------------------------------------------------------
+      await t.test('Table Pots displays Hand Payout separately from Session Winnings across multiway odd-chip splits and clears on next hand', async () => {
+        let handIdx = 0;
+        const deckFactory = () => {
+          handIdx += 1;
+          if (handIdx === 1) {
+            // Hand 1 (BTN=You, SB=Reginald, BB=Mei-Ling, UTG=Elon, CO=Buck):
+            // On hard mode with random=0.99: UTG(Elon), CO(Buck), SB(Reginald) fold -> Mei-Ling (BB) & Player (BTN) check down -> Mei-Ling wins $25!
+            const cards = [
+              new Card('♥', '4'), new Card('♣', '8'), // Player (BTN)
+              new Card('♣', '2'), new Card('♦', '5'), // Seat 1: Reginald (SB -> folds $5)
+              new Card('♠', 'A'), new Card('♥', 'A'), // Seat 2: Mei-Ling (BB -> wins $25!)
+              new Card('♥', '2'), new Card('♣', '5'), // Seat 3: Elon (UTG -> folds)
+              new Card('♦', '2'), new Card('♠', '5'), // Seat 4: Buck (CO -> folds)
+              new Card('♣', '3'), new Card('♦', '6'), new Card('♠', '9'),
+              new Card('♣', 'Q'),
+              new Card('♥', '7'),
+            ];
+            return { draw: () => cards.shift()! };
+          }
+          // Hand 2 (BTN=You, SB=Reginald, BB=Mei-Ling, UTG=Elon, CO=Buck):
+          // All 15 cards are unique. Reginald (3♥ 4♣) folds $5 dead and Buck (2♦ 5♠) folds pre-flop on Hard.
+          // Elon (5♣ 2♣) calls $10 pre-flop and bets $40 on the River when 4♦ completes a 5-high Straight for Player, Elon, and Mei-Ling.
+          // After Player calls $40, Mei-Ling acts last to call $40, settling a $155 three-way split ($52 Mei-Ling, $52 Elon, $51 Player).
+          const cards = [
+            new Card('♥', 'A'), new Card('♥', '2'), // Player (BTN): 5-high Straight
+            new Card('♥', '3'), new Card('♣', '4'), // Seat 1: Reginald (SB -> 0.247 < 0.32, folds $5 dead)
+            new Card('♠', '2'), new Card('♥', '4'), // Seat 2: Mei-Ling (BB -> checks, 5-high Straight)
+            new Card('♣', '5'), new Card('♣', '2'), // Seat 3: Elon (UTG -> 0.32 >= 0.32, calls $10, bets $40 on River)
+            new Card('♦', '2'), new Card('♠', '5'), // Seat 4: Buck (CO -> 0.25 < 0.32, folds)
+            new Card('♠', '3'), new Card('♣', '10'), new Card('♦', '5'), // Flop
+            new Card('♠', 'A'), // Turn
+            new Card('♦', '4'), // River -> 3-way Straight split of $155 ($52 Mei-Ling, $52 Elon, $51 Player)
+          ];
+          return { draw: () => cards.shift()! };
+        };
+
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('.opponent-pick-card[data-opp-id="reginald"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="meiling"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="elon"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="buck"]').click();
+            await page.locator('#btn-confirm-opponents').click();
+            await page.locator('#action-buttons-group button', { hasText: 'Hard' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            const readTablePots = async () =>
+              page.evaluate(() => {
+                const headers = Array.from(document.querySelectorAll('#pots-window .pots-window-cols span')).map(
+                  (el) => el.textContent?.trim() || '',
+                );
+                const bySeat: Record<string, { inPot: string; payout: string; session: string; stack: string }> = {};
+                document.querySelectorAll('#pots-window-body .pots-row').forEach((row) => {
+                  const id = row.getAttribute('data-seat-id') || '';
+                  bySeat[id] = {
+                    inPot: row.querySelector('[data-col="in-pot"]')?.textContent?.trim() || '',
+                    payout: row.querySelector('[data-col="hand-payout"]')?.textContent?.trim() || '',
+                    session: row.querySelector('[data-col="session-winnings"]')?.textContent?.trim() || '',
+                    stack: row.querySelector('[data-col="stack"]')?.textContent?.trim() || '',
+                  };
+                });
+                return { headers, bySeat };
+              });
+
+            // Before settlement, Hand Payout shows '—'
+            const preH1 = await readTablePots();
+            assert.deepEqual(preH1.headers, ['Player', 'In Pot', 'Hand Payout', 'Session Winnings', 'Stack']);
+            assert.equal(preH1.bySeat['meiling']?.payout, '—');
+            assert.equal(preH1.bySeat['player']?.payout, '—');
+
+            // Play Hand 1 to Showdown (Mei-Ling wins with Pocket Aces)
+            while (true) {
+              const title = (await page.locator('#action-prompt-title').textContent())?.trim() || '';
+              if (title.includes('Play another hand?')) break;
+              const checkBtn = page.locator('#action-buttons-group button[data-choice-id="check"]');
+              const callBtn = page.locator('#action-buttons-group button[data-choice-id="call"]');
+              if ((await checkBtn.count()) > 0) {
+                await checkBtn.click();
+              } else {
+                await callBtn.click();
+              }
+              await page.waitForFunction(() => {
+                const btns = Array.from(document.querySelectorAll('#action-buttons-group button'));
+                return btns.length > 0 && btns.every((b) => !(b as HTMLButtonElement).disabled);
+              });
+            }
+
+            const afterH1 = await readTablePots();
+            const h1MeiPayout = Number((afterH1.bySeat['meiling']?.payout || '$0').replace('$', ''));
+            assert.ok(h1MeiPayout > 0, `Expected Mei-Ling to win Hand 1 pot, got: ${JSON.stringify(afterH1.bySeat['meiling'])}`);
+            assert.equal(afterH1.bySeat['meiling']?.session, `$${h1MeiPayout}`);
+            assert.equal(afterH1.bySeat['player']?.payout, '$0');
+            assert.equal(afterH1.bySeat['elon']?.payout, '$0');
+
+            // Start Hand 2 -> Hand Payout clears to '—' while Session Winnings retains Hand 1 total!
+            await page.locator('#action-buttons-group button[data-choice-id="yes"]').click();
+            await waitForPromptReady(page, 'Pre-flop');
+            const startH2 = await readTablePots();
+            assert.equal(startH2.bySeat['meiling']?.payout, '—', 'Current-hand payout must clear when Hand 2 begins');
+            assert.equal(startH2.bySeat['player']?.payout, '—');
+            assert.equal(startH2.bySeat['meiling']?.session, `$${h1MeiPayout}`, 'Session winnings must persist across hands');
+
+            // Finish Hand 2 -> 3-way Straight split of $155 ($52 Mei-Ling, $52 Elon, $51 Player)
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await waitForPromptReady(page, 'Flop');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'Turn');
+            await page.locator('#action-buttons-group button[data-choice-id="check"]').click();
+            await waitForPromptReady(page, 'River');
+
+            const preRiverCall = await readTablePots();
+            const preCallPlayerStack = Number((preRiverCall.bySeat['player']?.stack || '$0').replace('$', ''));
+
+            // Sample Table Pots while Mei-Ling's final River turn is still playing
+            await page.evaluate(() => {
+              const snaps: Array<{
+                thinkingId: string;
+                playerPayout: string;
+                playerSession: string;
+                playerStack: string;
+                meiPayout: string;
+                meiSession: string;
+              }> = [];
+              (window as unknown as { __SPLIT_PLAYBACK_SNAPS__: typeof snaps }).__SPLIT_PLAYBACK_SNAPS__ = snaps;
+              const timer = setInterval(() => {
+                const thinking = document.querySelector('.character-container.is-thinking');
+                if (thinking) {
+                  const pRow = document.querySelector('#pots-window-body .pots-row[data-seat-id="player"]');
+                  const mRow = document.querySelector('#pots-window-body .pots-row[data-seat-id="meiling"]');
+                  snaps.push({
+                    thinkingId: thinking.getAttribute('data-opp-id') || '',
+                    playerPayout: pRow?.querySelector('[data-col="hand-payout"]')?.textContent?.trim() || '',
+                    playerSession: pRow?.querySelector('[data-col="session-winnings"]')?.textContent?.trim() || '',
+                    playerStack: pRow?.querySelector('[data-col="stack"]')?.textContent?.trim() || '',
+                    meiPayout: mRow?.querySelector('[data-col="hand-payout"]')?.textContent?.trim() || '',
+                    meiSession: mRow?.querySelector('[data-col="session-winnings"]')?.textContent?.trim() || '',
+                  });
+                }
+              }, 25);
+              (window as unknown as { __SPLIT_PLAYBACK_TIMER__: ReturnType<typeof setInterval> }).__SPLIT_PLAYBACK_TIMER__ = timer;
+            });
+
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await page.waitForSelector('.character-container.is-thinking[data-opp-id="meiling"]', { timeout: 5000 });
+            await waitForPromptReady(page, 'Play another hand?');
+
+            const playbackSnaps = await page.evaluate(() => {
+              clearInterval(
+                (window as unknown as { __SPLIT_PLAYBACK_TIMER__: ReturnType<typeof setInterval> }).__SPLIT_PLAYBACK_TIMER__,
+              );
+              return (
+                window as unknown as {
+                  __SPLIT_PLAYBACK_SNAPS__: Array<{
+                    thinkingId: string;
+                    playerPayout: string;
+                    playerSession: string;
+                    playerStack: string;
+                    meiPayout: string;
+                    meiSession: string;
+                  }>;
+                }
+              ).__SPLIT_PLAYBACK_SNAPS__;
+            });
+            assert.ok(playbackSnaps.length > 0, 'Expected to observe Mei-Ling thinking on River before settlement');
+            for (const snap of playbackSnaps) {
+              assert.equal(snap.thinkingId, 'meiling');
+              assert.equal(snap.playerPayout, '—', 'Hand Payout must stay cleared while Mei-Ling is still thinking');
+              assert.equal(snap.playerSession, '$0', `Player Session Winnings must stay $0 during playback, saw: ${snap.playerSession}`);
+              assert.equal(snap.playerStack, `$${preCallPlayerStack - 40}`, 'Player stack must stay pre-settlement during playback');
+              assert.equal(snap.meiPayout, '—');
+              assert.equal(snap.meiSession, `$${h1MeiPayout}`, `Mei-Ling Session Winnings must stay $${h1MeiPayout} during playback, saw: ${snap.meiSession}`);
+            }
+
+            const afterH2 = await readTablePots();
+            assert.equal(afterH2.bySeat['meiling']?.payout, '$52', 'Mei-Ling Hand 2 payout must include odd chip ($52)');
+            assert.equal(afterH2.bySeat['meiling']?.session, `$${h1MeiPayout + 52}`, 'Mei-Ling Session Winnings must equal Hand 1 + Hand 2');
+            assert.equal(afterH2.bySeat['elon']?.payout, '$52', 'Elon Hand 2 payout must include odd chip ($52)');
+            assert.equal(afterH2.bySeat['elon']?.session, '$52');
+            assert.equal(afterH2.bySeat['player']?.payout, '$51', 'Player Hand 2 payout must be $51');
+            assert.equal(afterH2.bySeat['player']?.session, '$51');
+            assert.equal(afterH2.bySeat['player']?.stack, `$${preCallPlayerStack - 40 + 51}`, 'Player stack must update together with payouts at showdown');
+            assert.equal(afterH2.bySeat['reginald']?.payout, '$0');
+            assert.equal(afterH2.bySeat['buck']?.payout, '$0');
+          },
+          {
+            turnSpeed: 0.15,
+            engineOptions: {
+              initialButtonSeatIndex: 4,
+              random: () => 0.99,
+              deckFactory,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 20: Cinematic Opponent-Turn Camera Zoom In / Zoom Out Sequence
+      // ----------------------------------------------------------------------
+      await t.test('camera zooms into each thinking opponent, zooms out after each decision, resets on player turn, and snaps out on Skip', async () => {
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('.opponent-pick-card[data-opp-id="reginald"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="meiling"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="elon"]').click();
+            await page.locator('.opponent-pick-card[data-opp-id="buck"]').click();
+            await page.locator('#btn-confirm-opponents').click();
+            await waitForPromptReady(page, 'Choose table difficulty:');
+
+            // Resting camera before gameplay starts
+            const initialCam = await page.evaluate(() => {
+              const cam = document.getElementById('table-camera');
+              return {
+                state: cam?.dataset['cameraState'] || '',
+                zoom: Number(cam?.dataset['cameraZoom'] || '0'),
+                isZoomed: Boolean(cam?.classList.contains('is-zoomed')),
+              };
+            });
+            assert.equal(initialCam.state, 'idle');
+            assert.equal(initialCam.zoom, 1);
+            assert.equal(initialCam.isZoomed, false);
+
+            // Record every camera state transition during Hand 1 opening turns (UTG=elon, CO=buck -> You=BTN)
+            await page.evaluate(() => {
+              const log: Array<{ state: string; oppId: string; zoom: number; isZoomed: boolean; viewportZoomed: boolean }> = [];
+              (window as unknown as { __CAM_LOG__: typeof log }).__CAM_LOG__ = log;
+              const cam = document.getElementById('table-camera');
+              const vp = document.querySelector('.pov-viewport');
+              if (!cam) return;
+              const obs = new MutationObserver(() => {
+                const entry = {
+                  state: cam.dataset['cameraState'] || '',
+                  oppId: cam.dataset['focusedOppId'] || '',
+                  zoom: Number(cam.dataset['cameraZoom'] || '1'),
+                  isZoomed: cam.classList.contains('is-zoomed'),
+                  viewportZoomed: Boolean(vp?.classList.contains('camera-zoomed')),
+                };
+                const prev = log[log.length - 1];
+                if (!prev || prev.state !== entry.state || prev.oppId !== entry.oppId) {
+                  log.push(entry);
+                }
+              });
+              obs.observe(cam, { attributes: true, attributeFilter: ['data-camera-state', 'data-focused-opp-id', 'class'] });
+              (window as unknown as { __CAM_OBS__: MutationObserver }).__CAM_OBS__ = obs;
+            });
+
+            // Pin browser Math.random so thinking interval is deterministic (~473ms at 0.25x vs ~120ms camera transition)
+            await page.evaluate(() => {
+              Math.random = () => 0.99;
+            });
+
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+
+            // Wait for first opponent (UTG Elon) to be zoomed in, wait for camera transform transition to settle, and verify framing
+            await page.waitForSelector('#table-camera.is-zoomed[data-focused-opp-id="elon"]', { timeout: 5000 });
+            await page.evaluate(
+              () =>
+                new Promise<void>((resolve) => {
+                  const cam = document.getElementById('table-camera');
+                  if (!cam) return resolve();
+                  const timer = setTimeout(resolve, 200);
+                  cam.addEventListener(
+                    'transitionend',
+                    (ev) => {
+                      if (ev.propertyName === 'transform') {
+                        clearTimeout(timer);
+                        resolve();
+                      }
+                    },
+                    { once: true },
+                  );
+                }),
+            );
+            const zoomedFraming = await page.evaluate(() => {
+              const vp = document.querySelector('.pov-viewport')!.getBoundingClientRect();
+              const seat = document.querySelector('.character-container[data-opp-id="elon"]')!;
+              const nameplate = seat.querySelector('.character-nameplate')!.getBoundingClientRect();
+              const avatar = seat.querySelector('.opponent-avatar')!.getBoundingClientRect();
+              const cam = document.getElementById('table-camera')!;
+              return {
+                hasFocusedClass: seat.classList.contains('camera-focused'),
+                zoom: Number(cam.dataset['cameraZoom'] || '1'),
+                nameplateTop: nameplate.top,
+                nameplateLeft: nameplate.left,
+                nameplateRight: nameplate.right,
+                avatarBottom: avatar.bottom,
+                vpTop: vp.top,
+                vpLeft: vp.left,
+                vpRight: vp.right,
+                vpBottom: vp.bottom,
+              };
+            });
+            assert.equal(zoomedFraming.hasFocusedClass, true);
+            assert.ok(zoomedFraming.zoom > 1.15, `Expected zoom > 1.15, got ${zoomedFraming.zoom}`);
+            assert.ok(
+              zoomedFraming.nameplateTop >= zoomedFraming.vpTop - 2,
+              `Zoomed nameplate must stay inside viewport top (${zoomedFraming.nameplateTop} vs ${zoomedFraming.vpTop})`,
+            );
+            assert.ok(
+              zoomedFraming.nameplateLeft >= zoomedFraming.vpLeft - 2 &&
+                zoomedFraming.nameplateRight <= zoomedFraming.vpRight + 2,
+              `Zoomed nameplate must stay horizontally inside viewport`,
+            );
+            assert.ok(
+              zoomedFraming.avatarBottom <= zoomedFraming.vpBottom + 2,
+              `Zoomed avatar must stay inside viewport bottom`,
+            );
+
+            // Wait until it is the user's turn on Pre-flop
+            await waitForPromptReady(page, 'Pre-flop');
+
+            const { camLog, playerTurnCam } = await page.evaluate(() => {
+              const obs = (window as unknown as { __CAM_OBS__?: MutationObserver }).__CAM_OBS__;
+              if (obs) obs.disconnect();
+              const cam = document.getElementById('table-camera');
+              const vp = document.querySelector('.pov-viewport');
+              return {
+                camLog: (
+                  window as unknown as {
+                    __CAM_LOG__: Array<{ state: string; oppId: string; zoom: number; isZoomed: boolean; viewportZoomed: boolean }>;
+                  }
+                ).__CAM_LOG__,
+                playerTurnCam: {
+                  state: cam?.dataset['cameraState'] || '',
+                  oppId: cam?.dataset['focusedOppId'] || '',
+                  zoom: Number(cam?.dataset['cameraZoom'] || '0'),
+                  isZoomed: Boolean(cam?.classList.contains('is-zoomed')),
+                  viewportZoomed: Boolean(vp?.classList.contains('camera-zoomed')),
+                  focusedSeats: document.querySelectorAll('.character-container.camera-focused').length,
+                },
+              };
+            });
+
+            // Expect exact zoom-in -> zoom-out -> zoom-in -> zoom-out choreography: elon -> idle -> buck -> idle
+            const sequence = camLog.map((e) => (e.state === 'focused' ? `focus:${e.oppId}` : 'idle'));
+            assert.deepEqual(
+              sequence,
+              ['focus:elon', 'idle', 'focus:buck', 'idle'],
+              `Expected zoom-in/zoom-out cycle per opponent before player turn, saw: ${JSON.stringify(sequence)}`,
+            );
+            for (const entry of camLog) {
+              if (entry.state === 'focused') {
+                assert.ok(entry.zoom > 1.15);
+                assert.equal(entry.isZoomed, true);
+                assert.equal(entry.viewportZoomed, true);
+              } else {
+                assert.equal(entry.zoom, 1);
+                assert.equal(entry.isZoomed, false);
+                assert.equal(entry.viewportZoomed, false);
+              }
+            }
+            assert.deepEqual(playerTurnCam, {
+              state: 'idle',
+              oppId: '',
+              zoom: 1,
+              isZoomed: false,
+              viewportZoomed: false,
+              focusedSeats: 0,
+            });
+
+            // Now call pre-flop so SB Reginald & BB Mei-Ling act, and click Skip mid-zoom -> camera must snap cleanly to idle
+            await page.locator('#action-buttons-group button[data-choice-id="call"]').click();
+            await page.waitForSelector('#table-camera.is-zoomed', { timeout: 5000 });
+            await page.locator('#skip-playback-btn').click();
+            await waitForPromptReady(page, 'Flop');
+
+            const afterSkipCam = await page.evaluate(() => {
+              const cam = document.getElementById('table-camera');
+              const vp = document.querySelector('.pov-viewport');
+              return {
+                state: cam?.dataset['cameraState'] || '',
+                oppId: cam?.dataset['focusedOppId'] || '',
+                zoom: Number(cam?.dataset['cameraZoom'] || '0'),
+                isZoomed: Boolean(cam?.classList.contains('is-zoomed')),
+                viewportZoomed: Boolean(vp?.classList.contains('camera-zoomed')),
+                focusedSeats: document.querySelectorAll('.character-container.camera-focused').length,
+              };
+            });
+            assert.deepEqual(afterSkipCam, {
+              state: 'idle',
+              oppId: '',
+              zoom: 1,
+              isZoomed: false,
+              viewportZoomed: false,
+              focusedSeats: 0,
+            });
+
+            // Verify Zoom toggle button defaults to On, disables zooming & persists across reload, and can re-enable / cancel mid-turn
+            const zoomToggleBtn = page.locator('#camera-zoom-toggle-btn');
+            assert.equal((await zoomToggleBtn.textContent())?.trim(), '🎥 Zoom: On');
+            assert.equal(await zoomToggleBtn.getAttribute('aria-pressed'), 'true');
+
+            await zoomToggleBtn.click();
+            assert.equal((await zoomToggleBtn.textContent())?.trim(), '🎥 Zoom: Off');
+            assert.equal(await zoomToggleBtn.getAttribute('aria-pressed'), 'false');
+            assert.equal(await zoomToggleBtn.getAttribute('data-zoom-enabled'), 'false');
+
+            // Reload and confirm Zoom: Off persists in localStorage
+            await page.reload({ waitUntil: 'networkidle' });
+            assert.equal((await zoomToggleBtn.textContent())?.trim(), '🎥 Zoom: Off');
+            assert.equal(await zoomToggleBtn.getAttribute('aria-pressed'), 'false');
+
+            // Observe camera while opponents act on the next street with Zoom disabled -> camera must NEVER zoom in
+            await page.evaluate(() => {
+              let sawZoom = false;
+              let sawThinking = false;
+              (window as unknown as { __DISABLED_ZOOM_CHECK__: () => { sawZoom: boolean; sawThinking: boolean } }).__DISABLED_ZOOM_CHECK__ =
+                () => ({ sawZoom, sawThinking });
+              const cam = document.getElementById('table-camera');
+              const scene = document.querySelector('.table-scene');
+              if (cam) {
+                new MutationObserver(() => {
+                  if (cam.classList.contains('is-zoomed') || cam.dataset['cameraState'] === 'focused') {
+                    sawZoom = true;
+                  }
+                }).observe(cam, { attributes: true, attributeFilter: ['class', 'data-camera-state'] });
+              }
+              if (scene) {
+                new MutationObserver(() => {
+                  if (document.querySelector('.character-container.is-thinking')) {
+                    sawThinking = true;
+                  }
+                }).observe(scene, { attributes: true, subtree: true, attributeFilter: ['class'] });
+              }
+            });
+
+            const flopCheck = page.locator('#action-buttons-group button[data-choice-id="check"]');
+            const flopCall = page.locator('#action-buttons-group button[data-choice-id="call"]');
+            if ((await flopCheck.count()) > 0) {
+              await flopCheck.click();
+            } else {
+              await flopCall.click();
+            }
+            await waitForPromptReady(page, 'Turn');
+
+            const disabledResult = await page.evaluate(() =>
+              (
+                window as unknown as { __DISABLED_ZOOM_CHECK__: () => { sawZoom: boolean; sawThinking: boolean } }
+              ).__DISABLED_ZOOM_CHECK__(),
+            );
+            assert.equal(disabledResult.sawThinking, true, 'Expected opponent turns to play while Zoom is Off');
+            assert.equal(disabledResult.sawZoom, false, 'Camera must NOT zoom in while Zoom toggle is Off');
+
+            // Re-enable Zoom via keyboard shortcut Z, trigger River opponent playback, and disable Zoom MID-TURN -> must zoom right back out!
+            await page.keyboard.press('z');
+            assert.equal((await zoomToggleBtn.textContent())?.trim(), '🎥 Zoom: On');
+            assert.equal(await zoomToggleBtn.getAttribute('aria-pressed'), 'true');
+
+            const turnCheck = page.locator('#action-buttons-group button[data-choice-id="check"]');
+            const turnCall = page.locator('#action-buttons-group button[data-choice-id="call"]');
+            if ((await turnCheck.count()) > 0) {
+              await turnCheck.click();
+            } else {
+              await turnCall.click();
+            }
+            await page.waitForSelector('#table-camera.is-zoomed', { timeout: 5000 });
+            await zoomToggleBtn.click();
+            assert.equal((await zoomToggleBtn.textContent())?.trim(), '🎥 Zoom: Off');
+            const midTurnDisabled = await page.evaluate(() => {
+              const cam = document.getElementById('table-camera');
+              return {
+                state: cam?.dataset['cameraState'] || '',
+                zoom: Number(cam?.dataset['cameraZoom'] || '0'),
+                isZoomed: Boolean(cam?.classList.contains('is-zoomed')),
+              };
+            });
+            assert.deepEqual(midTurnDisabled, { state: 'idle', zoom: 1, isZoomed: false });
+          },
+          {
+            turnSpeed: 0.25,
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 21: PR #34 Responsive Header, Table Pots Avoidance, Mid-Turn Reopen, and Phone Reflow Transition Duration
+      // ----------------------------------------------------------------------
+      await t.test('header stays onscreen at 690x800, zoomed opponent stays clear of open and mid-turn reopened Table Pots, and dialogue wrap preserves zoom transition duration at 1x', async () => {
+        const waitForTransformSettle = async (page: import('playwright').Page, selector: string, maxMs: number) => {
+          await page.evaluate(
+            ({ sel, timeoutMs }) =>
+              new Promise<void>((resolve) => {
+                const el = document.querySelector(sel);
+                if (!el) return resolve();
+                const timer = setTimeout(resolve, timeoutMs);
+                const onEnd = (ev: Event) => {
+                  if ((ev as TransitionEvent).propertyName === 'transform') {
+                    clearTimeout(timer);
+                    el.removeEventListener('transitionend', onEnd);
+                    resolve();
+                  }
+                };
+                el.addEventListener('transitionend', onEnd);
+              }),
+            { sel: selector, timeoutMs: maxMs },
+          );
+        };
+
+        // 1. Intermediate (690x800) & phone (390x844) with Table Pots OPEN:
+        //    pin Math.random so thinking phase (~851ms at 0.45x) far exceeds camera transition (~216ms),
+        //    sample right after #table-camera settles while Elon is still thinking
+        for (const vp of [
+          { width: 690, height: 800 },
+          { width: 390, height: 844 },
+        ]) {
+          await withGamePage(
+            async ({ page }) => {
+              await page.evaluate(() => {
+                Math.random = () => 0.99;
+              });
+              for (const id of ['reginald', 'meiling', 'elon', 'buck']) {
+                await page.locator(`.opponent-pick-card[data-opp-id="${id}"]`).click();
+              }
+              await page.locator('#btn-confirm-opponents').click();
+              await waitForPromptReady(page, 'Choose table difficulty:');
+
+              await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+              await page.waitForSelector('.character-container.is-thinking[data-opp-id="elon"]', { timeout: 5000 });
+              await waitForTransformSettle(page, '#table-camera', 320);
+
+              const layout = await page.evaluate(() => {
+                const vw = window.innerWidth;
+                const headerControls = Array.from(document.querySelectorAll('.top-nav button, .top-nav .stat-pill')).map((el) => {
+                  const r = el.getBoundingClientRect();
+                  return { id: el.id, left: r.left, right: r.right, width: r.width };
+                });
+                const cam = document.getElementById('table-camera')!;
+                const vpRect = document.querySelector('.pov-viewport')!.getBoundingClientRect();
+                const potsRect = document.getElementById('pots-window')!.getBoundingClientRect();
+                const seat = document.querySelector('.character-container[data-opp-id="elon"]')!;
+                const np = seat.querySelector('.character-nameplate')!.getBoundingClientRect();
+                const bub = seat.querySelector('.opponent-bubble')!.getBoundingClientRect();
+                const av = seat.querySelector('.opponent-avatar')!.getBoundingClientRect();
+                const overlaps = (a: DOMRect, b: DOMRect) =>
+                  a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+                return {
+                  vw,
+                  stillThinking: seat.classList.contains('is-thinking'),
+                  headerControls,
+                  camState: cam.dataset['cameraState'] || '',
+                  camZoom: Number(cam.dataset['cameraZoom'] || '1'),
+                  npOverlapsPots: overlaps(np, potsRect),
+                  bubOverlapsPots: overlaps(bub, potsRect),
+                  avOverlapsPots: overlaps(av, potsRect),
+                  npInsideVp: np.left >= vpRect.left - 2 && np.right <= vpRect.right + 2 && np.top >= vpRect.top - 2,
+                  bubInsideVp: bub.left >= vpRect.left - 2 && bub.right <= vpRect.right + 2 && bub.top >= vpRect.top - 2,
+                  avInsideVp: av.bottom <= vpRect.bottom + 2,
+                };
+              });
+
+              assert.equal(layout.stillThinking, true, `Expected Elon to still be thinking when sampled at ${vp.width}x${vp.height}`);
+              for (const ctrl of layout.headerControls) {
+                assert.ok(
+                  ctrl.left >= 0 && ctrl.right <= layout.vw + 1,
+                  `Header control #${ctrl.id} overflowed at ${vp.width}x${vp.height}: [${ctrl.left}, ${ctrl.right}] vs vw=${layout.vw}`,
+                );
+              }
+              assert.ok(
+                layout.headerControls.some((c) => c.id === 'sound-toggle'),
+                'Expected #sound-toggle in header controls',
+              );
+              assert.ok(
+                layout.headerControls.some((c) => c.id === 'camera-zoom-toggle-btn'),
+                'Expected #camera-zoom-toggle-btn in header controls',
+              );
+              assert.equal(layout.camState, 'focused', `Expected Elon focused cleanly at ${vp.width}x${vp.height}`);
+              assert.ok(layout.camZoom >= 1.15, `Expected zoom >= 1.15 at ${vp.width}x${vp.height}, got ${layout.camZoom}`);
+              assert.equal(layout.npOverlapsPots, false, `Nameplate must not overlap Table Pots at ${vp.width}x${vp.height}`);
+              assert.equal(layout.bubOverlapsPots, false, `Speech bubble must not overlap Table Pots at ${vp.width}x${vp.height}`);
+              assert.equal(layout.avOverlapsPots, false, `Avatar must not overlap Table Pots at ${vp.width}x${vp.height}`);
+              assert.equal(layout.npInsideVp, true, `Nameplate must stay inside viewport at ${vp.width}x${vp.height}`);
+              assert.equal(layout.bubInsideVp, true, `Speech bubble must stay inside viewport at ${vp.width}x${vp.height}`);
+              assert.equal(layout.avInsideVp, true, `Avatar must stay inside viewport at ${vp.width}x${vp.height}`);
+            },
+            {
+              turnSpeed: 0.45,
+              viewport: vp,
+              engineOptions: {
+                initialButtonSeatIndex: 0,
+                random: () => 0.5,
+              },
+            },
+          );
+        }
+
+        // 2. Mid-turn Table Pots REOPEN at 460x740 (where final settled panel bounds require the smaller zoom):
+        //    close Table Pots before Easy, reopen it while Elon is thinking, wait for both panel & camera transitions,
+        //    and verify zero overlap against the panel's final settled bounds
+        await withGamePage(
+          async ({ page }) => {
+            await page.evaluate(() => {
+              Math.random = () => 0.99;
+            });
+            for (const id of ['reginald', 'meiling', 'elon', 'buck']) {
+              await page.locator(`.opponent-pick-card[data-opp-id="${id}"]`).click();
+            }
+            await page.locator('#btn-confirm-opponents').click();
+            await waitForPromptReady(page, 'Choose table difficulty:');
+            await page.locator('#pots-toggle-btn').click();
+
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+            await page.waitForSelector('#table-camera.is-zoomed[data-focused-opp-id="elon"]', { timeout: 5000 });
+            const zoomBeforeReopen = await page.evaluate(() =>
+              Number(document.getElementById('table-camera')?.dataset['cameraZoom'] || '1'),
+            );
+            assert.ok(zoomBeforeReopen > 1.5, `Expected larger zoom with Table Pots closed at 460x740, saw ${zoomBeforeReopen}`);
+
+            // Reopen Table Pots mid-turn while Elon is still thinking (~1135ms thinking phase at 0.6x)
+            await page.locator('#pots-toggle-btn').click();
+            await Promise.all([
+              waitForTransformSettle(page, '#pots-window', 320),
+              waitForTransformSettle(page, '#table-camera', 420),
+            ]);
+
+            const afterReopen = await page.evaluate(() => {
+              const cam = document.getElementById('table-camera')!;
+              const vpRect = document.querySelector('.pov-viewport')!.getBoundingClientRect();
+              const potsRect = document.getElementById('pots-window')!.getBoundingClientRect();
+              const seat = document.querySelector('.character-container[data-opp-id="elon"]')!;
+              const np = seat.querySelector('.character-nameplate')!.getBoundingClientRect();
+              const bub = seat.querySelector('.opponent-bubble')!.getBoundingClientRect();
+              const av = seat.querySelector('.opponent-avatar')!.getBoundingClientRect();
+              const overlaps = (a: DOMRect, b: DOMRect) =>
+                a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+              return {
+                stillThinking: seat.classList.contains('is-thinking'),
+                camState: cam.dataset['cameraState'] || '',
+                camZoom: Number(cam.dataset['cameraZoom'] || '1'),
+                npOverlapsPots: overlaps(np, potsRect),
+                bubOverlapsPots: overlaps(bub, potsRect),
+                avOverlapsPots: overlaps(av, potsRect),
+                npInsideVp: np.left >= vpRect.left - 2 && np.right <= vpRect.right + 2 && np.top >= vpRect.top - 2,
+                bubInsideVp: bub.left >= vpRect.left - 2 && bub.right <= vpRect.right + 2 && bub.top >= vpRect.top - 2,
+                avInsideVp: av.bottom <= vpRect.bottom + 2,
+              };
+            });
+
+            assert.equal(afterReopen.stillThinking, true, 'Expected Elon to still be thinking after reopening Table Pots');
+            assert.equal(afterReopen.camState, 'focused');
+            assert.ok(
+              afterReopen.camZoom < zoomBeforeReopen - 0.1,
+              `Reopening Table Pots at 460x740 must reduce zoom to fit final panel bounds (before=${zoomBeforeReopen}, after=${afterReopen.camZoom})`,
+            );
+            assert.equal(afterReopen.npOverlapsPots, false, 'Reopened Table Pots must not overlap Elon nameplate at 460x740');
+            assert.equal(afterReopen.bubOverlapsPots, false, 'Reopened Table Pots must not overlap Elon speech bubble at 460x740');
+            assert.equal(afterReopen.avOverlapsPots, false, 'Reopened Table Pots must not overlap Elon avatar at 460x740');
+            assert.equal(afterReopen.npInsideVp, true);
+            assert.equal(afterReopen.bubInsideVp, true);
+            assert.equal(afterReopen.avInsideVp, true);
+          },
+          {
+            turnSpeed: 0.6,
+            viewport: { width: 460, height: 740 },
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+            },
+          },
+        );
+
+        // 3. Phone (390x844) with Table Pots CLOSED at 1x speed: dialogue wrapping changes viewport height,
+        //    and the camera zoom-in transition duration must stay > 0s (never snapped to 0ms / .camera-instant)
+        await withGamePage(
+          async ({ page }) => {
+            for (const id of ['reginald', 'meiling', 'elon', 'buck']) {
+              await page.locator(`.opponent-pick-card[data-opp-id="${id}"]`).click();
+            }
+            await page.locator('#btn-confirm-opponents').click();
+            await waitForPromptReady(page, 'Choose table difficulty:');
+            await page.locator('#pots-toggle-btn').click();
+
+            await page.evaluate(() => {
+              const samples: Array<{ oppId: string; durationSec: number; instant: boolean }> = [];
+              (window as unknown as { __PHONE_DUR_SAMPLES__: typeof samples }).__PHONE_DUR_SAMPLES__ = samples;
+              const cam = document.getElementById('table-camera')!;
+              const vp = document.querySelector('.pov-viewport')!;
+              let lastH = vp.getBoundingClientRect().height;
+              let heightChanges = 0;
+              (window as unknown as { __PHONE_VP_CHANGES__: () => number }).__PHONE_VP_CHANGES__ = () => heightChanges;
+              const capture = () => {
+                const h = vp.getBoundingClientRect().height;
+                if (Math.abs(h - lastH) > 0.5) {
+                  heightChanges += 1;
+                  lastH = h;
+                }
+                if (cam.dataset['cameraState'] === 'focused') {
+                  samples.push({
+                    oppId: cam.dataset['focusedOppId'] || '',
+                    durationSec: parseFloat(getComputedStyle(cam).transitionDuration || '0'),
+                    instant: cam.classList.contains('camera-instant'),
+                  });
+                }
+              };
+              const mo = new MutationObserver(capture);
+              mo.observe(cam, { attributes: true, attributeFilter: ['style', 'class', 'data-camera-state'] });
+              const ro = new ResizeObserver(capture);
+              ro.observe(vp);
+              let rafId = 0;
+              const tick = () => {
+                capture();
+                rafId = requestAnimationFrame(tick);
+              };
+              rafId = requestAnimationFrame(tick);
+              (window as unknown as { __STOP_PHONE_DUR__: () => void }).__STOP_PHONE_DUR__ = () => {
+                cancelAnimationFrame(rafId);
+                mo.disconnect();
+                ro.disconnect();
+              };
+            });
+
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            const durationReport = await page.evaluate(() => {
+              (window as unknown as { __STOP_PHONE_DUR__: () => void }).__STOP_PHONE_DUR__();
+              const samples = (
+                window as unknown as {
+                  __PHONE_DUR_SAMPLES__: Array<{ oppId: string; durationSec: number; instant: boolean }>;
+                }
+              ).__PHONE_DUR_SAMPLES__;
+              return {
+                vpHeightChanges: (window as unknown as { __PHONE_VP_CHANGES__: () => number }).__PHONE_VP_CHANGES__(),
+                sampleCount: samples.length,
+                focusedOpps: [...new Set(samples.map((s) => s.oppId))],
+                snappedSamples: samples.filter((s) => s.instant || s.durationSec <= 0),
+                minDurationSec: samples.reduce((min, s) => Math.min(min, s.durationSec), Infinity),
+              };
+            });
+
+            assert.ok(durationReport.vpHeightChanges > 0, 'Expected dialogue wrapping to change viewport height at 390x844');
+            assert.ok(durationReport.sampleCount > 0, 'Expected focused camera samples during 1x playback');
+            assert.deepEqual(durationReport.focusedOpps, ['elon', 'buck']);
+            assert.deepEqual(
+              durationReport.snappedSamples,
+              [],
+              `Zoom-in transition must not drop to 0s during dialogue wrap, saw: ${JSON.stringify(durationReport.snappedSamples)}`,
+            );
+            assert.ok(
+              durationReport.minDurationSec >= 0.18,
+              `Expected preserved transition duration >= 0.18s at 1x, saw ${durationReport.minDurationSec}s`,
+            );
+          },
+          {
+            viewport: { width: 390, height: 844 },
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 22: Non-Intrusive Side & Bottom Localhost Mock Ads, Responsive Sizing & Server Disable Precedence
+      // ----------------------------------------------------------------------
+      await t.test('localhost renders exact-sized non-overlapping mock ads, hides cleanly on small viewports, and honors ADS_ENABLED=false over ?ads=mock', async () => {
         await withGamePage(
           async ({ page, baseUrl }) => {
             const externalRequests: string[] = [];
@@ -2932,13 +4331,17 @@ test(
             await page.waitForSelector('#ad-slot-side .mock-ad-card', { timeout: 5000 });
             await page.waitForSelector('#ad-slot-bottom .mock-ad-card', { timeout: 5000 });
 
-            // 1. Desktop Wide (1440x900): both side & bottom mock ads visible, distinct, non-overlapping
+            // 1. Desktop Wide (1440x900): exact 160x600 side & 728x90 bottom frames, zero overlap, zero external requests
             const desktopLayout = await page.evaluate(() => {
               const adsApi = (window as unknown as {
                 HighRollerAds: { getMode: () => string; getActiveCreatives: () => Record<string, string> };
               }).HighRollerAds;
-              const sideRect = document.getElementById('ad-slot-side')!.getBoundingClientRect();
-              const bottomRect = document.getElementById('ad-slot-bottom')!.getBoundingClientRect();
+              const sideEl = document.getElementById('ad-slot-side')!;
+              const bottomEl = document.getElementById('ad-slot-bottom')!;
+              const sideRect = sideEl.getBoundingClientRect();
+              const bottomRect = bottomEl.getBoundingClientRect();
+              const sideFrame = document.getElementById('ad-frame-side')!.getBoundingClientRect();
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
               const vpRect = document.querySelector('.pov-viewport')!.getBoundingClientRect();
               const hudRect = document.querySelector('.bottom-hud')!.getBoundingClientRect();
               const tableRect = document.querySelector('.poker-table-surface')!.getBoundingClientRect();
@@ -2962,6 +4365,8 @@ test(
                   width: bottomRect.width,
                   height: bottomRect.height,
                 },
+                sideFrame: { width: sideFrame.width, height: sideFrame.height, bottom: sideFrame.bottom },
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
                 vpRight: vpRect.right,
                 hudBottom: hudRect.bottom,
                 tableRight: tableRect.right,
@@ -2979,7 +4384,11 @@ test(
               desktopLayout.creatives['bottom'],
               'Side and bottom slots must show distinct random mock ads',
             );
-            assert.ok(desktopLayout.sideRect.width >= 160, 'Side rail must fit 160px skyscraper');
+            assert.ok(Math.abs(desktopLayout.sideFrame.width - 160) <= 1, `Expected 160px side frame width, got ${desktopLayout.sideFrame.width}`);
+            assert.ok(Math.abs(desktopLayout.sideFrame.height - 600) <= 1, `Expected 600px side frame height, got ${desktopLayout.sideFrame.height}`);
+            assert.ok(desktopLayout.sideFrame.bottom <= desktopLayout.sideRect.bottom + 1, 'Side 160x600 creative must not clip');
+            assert.ok(Math.abs(desktopLayout.bottomFrame.width - 728) <= 1, `Expected 728px desktop bottom frame width, got ${desktopLayout.bottomFrame.width}`);
+            assert.ok(Math.abs(desktopLayout.bottomFrame.height - 90) <= 1, `Expected 90px desktop bottom frame height, got ${desktopLayout.bottomFrame.height}`);
             assert.ok(desktopLayout.sideRect.left >= desktopLayout.vpRight - 1, 'Side ad must sit strictly outside .pov-viewport');
             assert.ok(desktopLayout.sideRect.left >= desktopLayout.tableRight - 1, 'Side ad must not overlap poker table');
             assert.ok(desktopLayout.sideRect.left > desktopLayout.potsRight, 'Side ad must stay clear of Table Pots window');
@@ -2999,13 +4408,13 @@ test(
             const toastText = (await page.locator('#mock-ad-toast').textContent()) || '';
             assert.match(toastText, /Mock Ad Preview \(localhost\)/);
 
-            // 2. Mobile Portrait (390x844): side rail hidden, compact bottom banner visible below HUD
+            // 2. Mobile Portrait (390x844): side rail hidden, exact 320x50 bottom banner visible below HUD
             await page.setViewportSize({ width: 390, height: 844 });
-            await page.waitForTimeout(120);
+            await page.waitForTimeout(150);
             const mobileLayout = await page.evaluate(() => {
               const sideDisplay = getComputedStyle(document.getElementById('ad-slot-side')!).display;
               const bottomEl = document.getElementById('ad-slot-bottom')!;
-              const bottomFrame = bottomEl.querySelector('.ad-unit-frame')!.getBoundingClientRect();
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
               const bottomRect = bottomEl.getBoundingClientRect();
               const hudRect = document.querySelector('.bottom-hud')!.getBoundingClientRect();
               const foldRect = document
@@ -3016,6 +4425,7 @@ test(
                 bottomDisplay: getComputedStyle(bottomEl).display,
                 bottomTop: bottomRect.top,
                 bottomBottom: bottomRect.bottom,
+                bottomFrameW: bottomFrame.width,
                 bottomFrameH: bottomFrame.height,
                 hudBottom: hudRect.bottom,
                 foldBottom: foldRect.bottom,
@@ -3026,19 +4436,17 @@ test(
             assert.notEqual(
               mobileLayout.bottomDisplay,
               'none',
-              'Compact bottom ad banner should remain visible on mobile portrait',
+              'Compact bottom ad banner should remain visible on tall mobile portrait (390x844)',
             );
-            assert.ok(
-              mobileLayout.bottomFrameH <= 52,
-              `Mobile bottom banner should be ~50px tall, got ${mobileLayout.bottomFrameH}`,
-            );
+            assert.ok(Math.abs(mobileLayout.bottomFrameW - 320) <= 1, `Expected 320px mobile bottom frame width, got ${mobileLayout.bottomFrameW}`);
+            assert.ok(Math.abs(mobileLayout.bottomFrameH - 50) <= 1, `Expected 50px mobile bottom frame height, got ${mobileLayout.bottomFrameH}`);
             assert.ok(mobileLayout.bottomTop >= mobileLayout.hudBottom - 1, 'Mobile bottom ad must sit below HUD');
             assert.ok(mobileLayout.foldBottom <= mobileLayout.bottomTop + 1, 'Fold button must stay above mobile bottom ad');
             assert.ok(mobileLayout.bottomBottom <= mobileLayout.vh + 1, 'Mobile bottom ad must stay onscreen');
 
             // 3. Short Landscape (844x390): BOTH ad slots collapse cleanly
             await page.setViewportSize({ width: 844, height: 390 });
-            await page.waitForTimeout(120);
+            await page.waitForTimeout(150);
             const landscapeDisplays = await page.evaluate(() => ({
               side: getComputedStyle(document.getElementById('ad-slot-side')!).display,
               bottom: getComputedStyle(document.getElementById('ad-slot-bottom')!).display,
@@ -3061,6 +4469,300 @@ test(
             assert.equal(offState.bottomHidden, true);
           },
           { turnSpeed: 0.02, engineOptions: { random: () => 0.5 } },
+        );
+
+        // 5. Server-side ADS_ENABLED=false MUST disable ads even when ?ads=mock is passed in the URL
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'disabled';
+            });
+            const disabledState = await page.evaluate(() => ({
+              mode: (window as unknown as { HighRollerAds: { getMode: () => string } }).HighRollerAds.getMode(),
+              sideHidden: document.getElementById('ad-slot-side')!.hidden,
+              bottomHidden: document.getElementById('ad-slot-bottom')!.hidden,
+              sideChildren: document.getElementById('ad-frame-side')!.children.length,
+              bottomChildren: document.getElementById('ad-frame-bottom')!.children.length,
+            }));
+            assert.equal(disabledState.mode, 'disabled');
+            assert.equal(disabledState.sideHidden, true);
+            assert.equal(disabledState.bottomHidden, true);
+            assert.equal(disabledState.sideChildren, 0);
+            assert.equal(disabledState.bottomChildren, 0);
+          },
+          {
+            viewport: { width: 1440, height: 900 },
+            serverOptions: { adConfig: { enabled: false } },
+            initialPath: '/?ads=mock',
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 23: Short Portrait Phone (390x640) River — Bottom Ad Hides So All 5 Community Cards Stay Clear
+      // ----------------------------------------------------------------------
+      await t.test('short portrait phone (390x640) hides bottom ad banner and keeps all 5 River community cards clear of hand rank and player cards', async () => {
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('#btn-random-opponents').click();
+            await page.waitForSelector('dialog#opponent-modal-overlay', { state: 'hidden' });
+            await page.locator('#action-buttons-group button', { hasText: 'Medium' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            // Ensure Table Pots is closed (matches short portrait playtest)
+            const potsOpen = await page.evaluate(() => !document.getElementById('pots-window')!.hidden);
+            if (potsOpen) {
+              await page.locator('#pots-toggle-btn').click();
+            }
+
+            // Play to River (calling/checking through Pre-flop, Flop, Turn)
+            for (const nextStreet of ['Flop', 'Turn', 'River']) {
+              const checkOrCall = page.locator(
+                '#action-buttons-group button[data-choice-id="check"], #action-buttons-group button[data-choice-id="call"]',
+              );
+              await checkOrCall.first().click();
+              await waitForPromptReady(page, nextStreet);
+            }
+
+            const riverLayout = await page.evaluate(() => {
+              const bottomDisplay = getComputedStyle(document.getElementById('ad-slot-bottom')!).display;
+              const sideDisplay = getComputedStyle(document.getElementById('ad-slot-side')!).display;
+              const rankRect = document.getElementById('player-hand-rank')!.getBoundingClientRect();
+              const handCardsRect = document.getElementById('player-cards-container')!.getBoundingClientRect();
+              const slots = [0, 1, 2, 3, 4].map((idx) => {
+                const el = document.getElementById(`slot-${idx}`)!;
+                const rect = el.getBoundingClientRect();
+                const hasCard = Boolean(el.querySelector('.card'));
+                const overlapsRank =
+                  rect.right > rankRect.left + 1 &&
+                  rect.left < rankRect.right - 1 &&
+                  rect.bottom > rankRect.top + 1 &&
+                  rect.top < rankRect.bottom - 1;
+                const overlapsHandCards =
+                  rect.right > handCardsRect.left + 1 &&
+                  rect.left < handCardsRect.right - 1 &&
+                  rect.bottom > handCardsRect.top + 1 &&
+                  rect.top < handCardsRect.bottom - 1;
+                return {
+                  idx,
+                  hasCard,
+                  top: rect.top,
+                  bottom: rect.bottom,
+                  overlapsRank,
+                  overlapsHandCards,
+                };
+              });
+              return {
+                bottomDisplay,
+                sideDisplay,
+                rankTop: rankRect.top,
+                slots,
+              };
+            });
+
+            assert.equal(riverLayout.sideDisplay, 'none', 'Side ad must be hidden at 390x640');
+            assert.equal(riverLayout.bottomDisplay, 'none', 'Bottom ad must be hidden on short portrait phone (390x640)');
+            for (const slot of riverLayout.slots) {
+              assert.equal(slot.hasCard, true, `Community slot #slot-${slot.idx} must hold a dealt River card`);
+              assert.equal(
+                slot.overlapsRank,
+                false,
+                `#player-hand-rank (top=${riverLayout.rankTop}) must not cover community card #slot-${slot.idx} (bottom=${slot.bottom})`,
+              );
+              assert.equal(
+                slot.overlapsHandCards,
+                false,
+                `#player-cards-container must not cover community card #slot-${slot.idx}`,
+              );
+            }
+          },
+          {
+            turnSpeed: 0.02,
+            viewport: { width: 390, height: 640 },
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 24: Stubbed Hosted AdSense — Exact Breakpoint Sizing, Unclipped Short-Desktop Hide & Hidden-to-Visible Resize
+      // ----------------------------------------------------------------------
+      await t.test('hosted AdSense mounts exact breakpoint unit sizes without clipping, hides short-desktop side slot, and mounts once on hidden-to-visible resize', async () => {
+        const installAdSenseStubs = async (page: Page) => {
+          await page.addInitScript(() => {
+            const pushes: unknown[] = [];
+            (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__ = pushes;
+            (window as unknown as { adsbygoogle: { push: (arg: unknown) => number } }).adsbygoogle = {
+              push(arg: unknown) {
+                pushes.push(arg);
+                return pushes.length;
+              },
+            };
+          });
+          await page.route('**/api/ad-config', async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json; charset=utf-8',
+              body: JSON.stringify({
+                enabled: true,
+                provider: 'adsense',
+                clientId: 'ca-pub-1234567890123456',
+                slots: { side: '1111111111', bottom: '2222222222' },
+              }),
+            });
+          });
+          await page.route('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js*', async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/javascript; charset=utf-8',
+              body: 'window.__ADSENSE_SCRIPT_LOADED__ = true;',
+            });
+          });
+        };
+
+        // 1. Short desktop (1280x640): side 160x600 hides cleanly (zero clipping), bottom mounts exact 728x90
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'adsense';
+            });
+            const shortDesktop = await page.evaluate(() => {
+              const sideSlot = document.getElementById('ad-slot-side')!;
+              const bottomSlot = document.getElementById('ad-slot-bottom')!;
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const bottomIns = bottomSlot.querySelector('ins.adsbygoogle') as HTMLElement | null;
+              const bottomInsRect = bottomIns?.getBoundingClientRect() ?? null;
+              const sideIns = sideSlot.querySelector('ins.adsbygoogle');
+              return {
+                sideDisplay: getComputedStyle(sideSlot).display,
+                sideHidden: sideSlot.hidden,
+                sideHasIns: Boolean(sideIns),
+                bottomDisplay: getComputedStyle(bottomSlot).display,
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
+                bottomInsSize: bottomIns?.dataset['adUnitSize'] ?? null,
+                bottomInsRect: bottomInsRect ? { width: bottomInsRect.width, height: bottomInsRect.height } : null,
+                pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+              };
+            });
+            assert.ok(shortDesktop.sideDisplay === 'none' || shortDesktop.sideHidden, 'Side 160x600 slot must hide at 1280x640');
+            assert.equal(shortDesktop.sideHasIns, false, 'Hidden side slot must not mount an AdSense <ins>');
+            assert.notEqual(shortDesktop.bottomDisplay, 'none');
+            assert.equal(shortDesktop.bottomInsSize, '728x90');
+            assert.ok(Math.abs(shortDesktop.bottomFrame.width - 728) <= 1);
+            assert.ok(Math.abs(shortDesktop.bottomFrame.height - 90) <= 1);
+            assert.ok(Math.abs((shortDesktop.bottomInsRect?.width ?? 0) - 728) <= 1);
+            assert.ok(Math.abs((shortDesktop.bottomInsRect?.height ?? 0) - 90) <= 1);
+            assert.equal(shortDesktop.pushCount, 1);
+          },
+          {
+            viewport: { width: 1280, height: 640 },
+            beforeNavigate: installAdSenseStubs,
+          },
+        );
+
+        // 2. Tall mobile portrait (390x844): bottom mounts exact 320x50 unit matching its 320x50 frame (never 90px)
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'adsense';
+            });
+            const mobileAdSense = await page.evaluate(() => {
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const bottomIns = document.querySelector('#ad-slot-bottom ins.adsbygoogle') as HTMLElement | null;
+              const bottomInsRect = bottomIns?.getBoundingClientRect() ?? null;
+              return {
+                bottomInsSize: bottomIns?.dataset['adUnitSize'] ?? null,
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
+                bottomInsRect: bottomInsRect ? { width: bottomInsRect.width, height: bottomInsRect.height } : null,
+                pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+              };
+            });
+            assert.equal(mobileAdSense.bottomInsSize, '320x50');
+            assert.ok(Math.abs(mobileAdSense.bottomFrame.width - 320) <= 1);
+            assert.ok(Math.abs(mobileAdSense.bottomFrame.height - 50) <= 1);
+            assert.ok(Math.abs((mobileAdSense.bottomInsRect?.width ?? 0) - 320) <= 1);
+            assert.ok(Math.abs((mobileAdSense.bottomInsRect?.height ?? 0) - 50) <= 1);
+            assert.equal(mobileAdSense.pushCount, 1);
+          },
+          {
+            viewport: { width: 390, height: 844 },
+            beforeNavigate: installAdSenseStubs,
+          },
+        );
+
+        // 3. Load hidden at 844x390 -> resize to 1440x900: both slots mount exactly once with zero clipping
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'adsense';
+            });
+            const initialHidden = await page.evaluate(() => ({
+              sideIns: Boolean(document.querySelector('#ad-slot-side ins.adsbygoogle')),
+              bottomIns: Boolean(document.querySelector('#ad-slot-bottom ins.adsbygoogle')),
+              pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+            }));
+            assert.equal(initialHidden.sideIns, false, 'Side slot must not mount while hidden at 844x390');
+            assert.equal(initialHidden.bottomIns, false, 'Bottom slot must not mount while hidden at 844x390');
+            assert.equal(initialHidden.pushCount, 0);
+
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.waitForFunction(() => {
+              return (
+                Boolean(document.querySelector('#ad-slot-side ins.adsbygoogle')) &&
+                Boolean(document.querySelector('#ad-slot-bottom ins.adsbygoogle'))
+              );
+            });
+
+            const afterResize = await page.evaluate(() => {
+              const sideFrame = document.getElementById('ad-frame-side')!.getBoundingClientRect();
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const sideIns = document.querySelector('#ad-slot-side ins.adsbygoogle') as HTMLElement;
+              const bottomIns = document.querySelector('#ad-slot-bottom ins.adsbygoogle') as HTMLElement;
+              const sideInsRect = sideIns.getBoundingClientRect();
+              const bottomInsRect = bottomIns.getBoundingClientRect();
+              return {
+                sideInsSize: sideIns.dataset['adUnitSize'],
+                bottomInsSize: bottomIns.dataset['adUnitSize'],
+                sideFrame: { width: sideFrame.width, height: sideFrame.height },
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
+                sideInsRect: { width: sideInsRect.width, height: sideInsRect.height },
+                bottomInsRect: { width: bottomInsRect.width, height: bottomInsRect.height },
+                pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+              };
+            });
+            assert.equal(afterResize.sideInsSize, '160x600');
+            assert.equal(afterResize.bottomInsSize, '728x90');
+            assert.ok(Math.abs(afterResize.sideFrame.width - 160) <= 1);
+            assert.ok(Math.abs(afterResize.sideFrame.height - 600) <= 1);
+            assert.ok(Math.abs(afterResize.sideInsRect.width - 160) <= 1);
+            assert.ok(Math.abs(afterResize.sideInsRect.height - 600) <= 1);
+            assert.ok(Math.abs(afterResize.bottomFrame.width - 728) <= 1);
+            assert.ok(Math.abs(afterResize.bottomFrame.height - 90) <= 1);
+            assert.ok(Math.abs(afterResize.bottomInsRect.width - 728) <= 1);
+            assert.ok(Math.abs(afterResize.bottomInsRect.height - 90) <= 1);
+            assert.equal(afterResize.pushCount, 2, 'Each AdSense slot should initialize exactly once');
+
+            // Further resize cycles must NOT double-push already-mounted slots
+            await page.setViewportSize({ width: 844, height: 390 });
+            await page.waitForTimeout(100);
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.waitForTimeout(100);
+            const pushCountAfterToggle = await page.evaluate(
+              () => (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+            );
+            assert.equal(pushCountAfterToggle, 2, 'Repeated resizes must not double-push mounted AdSense slots');
+          },
+          {
+            viewport: { width: 844, height: 390 },
+            beforeNavigate: installAdSenseStubs,
+          },
         );
       });
     } finally {

@@ -122,6 +122,9 @@
 
   let currentMode = 'mock';
   let activeCreatives = { side: null, bottom: null };
+  let activeAdSenseConfig = null;
+  let mountedAdSenseSlots = { side: null, bottom: null };
+  let resizeSyncScheduled = false;
   let toastTimer = null;
 
   function isLocalhostEnvironment() {
@@ -241,6 +244,51 @@
     return btn;
   }
 
+  function getExpectedSlotSize(slotKey) {
+    if (slotKey === 'side') {
+      return { width: 160, height: 600 };
+    }
+    return window.innerWidth <= 767 ? { width: 320, height: 50 } : { width: 728, height: 90 };
+  }
+
+  function updateSlotDimensionLabels() {
+    const sideDimEl = document.getElementById('ad-dimensions-side');
+    const bottomDimEl = document.getElementById('ad-dimensions-bottom');
+    const sideSize = getExpectedSlotSize('side');
+    const bottomSize = getExpectedSlotSize('bottom');
+    if (sideDimEl) sideDimEl.textContent = `${sideSize.width}×${sideSize.height}`;
+    if (bottomDimEl) bottomDimEl.textContent = `${bottomSize.width}×${bottomSize.height}`;
+  }
+
+  function canSlotFitCreative(slotKey, slotEl, frameEl, reqWidth, reqHeight) {
+    if (!slotEl || !frameEl || !isElementVisible(slotEl)) return false;
+    const slotRect = slotEl.getBoundingClientRect();
+    const frameRect = frameEl.getBoundingClientRect();
+    if (frameRect.width < reqWidth - 1 || frameRect.height < reqHeight - 1) {
+      return false;
+    }
+    // Verify the slot container itself isn't clipped by its flex parent (e.g. short desktop height on side rail)
+    if (slotKey === 'side') {
+      const shellEl = slotEl.parentElement;
+      const shellHeight = shellEl ? shellEl.getBoundingClientRect().height : window.innerHeight;
+      const headerEl = slotEl.querySelector('.ad-slot-header');
+      const headerHeight = headerEl ? headerEl.getBoundingClientRect().height : 16;
+      const styles = window.getComputedStyle(slotEl);
+      const padV = (parseFloat(styles.paddingTop) || 0) + (parseFloat(styles.paddingBottom) || 0);
+      const rowGap = parseFloat(styles.rowGap) || 0;
+      const availableInnerHeight = shellHeight - padV - headerHeight - rowGap;
+      if (availableInnerHeight < reqHeight - 1) {
+        return false;
+      }
+      if (slotRect.height < reqHeight + headerHeight - 2) {
+        return false;
+      }
+    } else if (slotRect.width < reqWidth - 1 || frameRect.right > window.innerWidth + 1) {
+      return false;
+    }
+    return true;
+  }
+
   function renderMockAds(rng) {
     const sideSlot = document.getElementById('ad-slot-side');
     const bottomSlot = document.getElementById('ad-slot-bottom');
@@ -249,9 +297,12 @@
     const sideBadge = document.getElementById('ad-badge-side');
     const bottomBadge = document.getElementById('ad-badge-bottom');
 
+    activeAdSenseConfig = null;
+    mountedAdSenseSlots = { side: null, bottom: null };
     const [sideAd, bottomAd] = pickDistinctRandomMockAds(2, rng);
 
     if (sideSlot && sideFrame && sideAd) {
+      delete sideSlot.dataset.fitHidden;
       sideSlot.hidden = false;
       sideSlot.dataset.adMode = 'mock';
       sideSlot.dataset.creativeId = sideAd.id;
@@ -261,6 +312,7 @@
     }
 
     if (bottomSlot && bottomFrame && bottomAd) {
+      delete bottomSlot.dataset.fitHidden;
       bottomSlot.hidden = false;
       bottomSlot.dataset.adMode = 'mock';
       bottomSlot.dataset.creativeId = bottomAd.id;
@@ -268,14 +320,19 @@
       bottomFrame.replaceChildren(createMockAdCardElement(bottomAd, 'bottom'));
       activeCreatives.bottom = bottomAd.id;
     }
+
+    syncSlotsForViewport();
   }
 
   function disableAllAdSlots() {
     currentMode = 'disabled';
     activeCreatives = { side: null, bottom: null };
+    activeAdSenseConfig = null;
+    mountedAdSenseSlots = { side: null, bottom: null };
     for (const id of ['ad-slot-side', 'ad-slot-bottom']) {
       const el = document.getElementById(id);
       if (el) {
+        delete el.dataset.fitHidden;
         el.hidden = true;
         el.dataset.adMode = 'disabled';
         delete el.dataset.creativeId;
@@ -293,6 +350,96 @@
     return style.display !== 'none' && style.visibility !== 'hidden';
   }
 
+  function syncSlotsForViewport() {
+    updateSlotDimensionLabels();
+    if (currentMode === 'disabled') return;
+
+    const slotSpecs = [
+      {
+        key: 'side',
+        slotEl: document.getElementById('ad-slot-side'),
+        frameEl: document.getElementById('ad-frame-side'),
+        badgeEl: document.getElementById('ad-badge-side'),
+        slotId: activeAdSenseConfig && activeAdSenseConfig.slots ? activeAdSenseConfig.slots.side : null,
+      },
+      {
+        key: 'bottom',
+        slotEl: document.getElementById('ad-slot-bottom'),
+        frameEl: document.getElementById('ad-frame-bottom'),
+        badgeEl: document.getElementById('ad-badge-bottom'),
+        slotId: activeAdSenseConfig && activeAdSenseConfig.slots ? activeAdSenseConfig.slots.bottom : null,
+      },
+    ];
+
+    for (const spec of slotSpecs) {
+      if (!spec.slotEl || !spec.frameEl) continue;
+
+      if (currentMode === 'adsense') {
+        if (!activeAdSenseConfig || !activeAdSenseConfig.clientId || !spec.slotId) {
+          delete spec.slotEl.dataset.fitHidden;
+          spec.slotEl.hidden = true;
+          continue;
+        }
+        spec.slotEl.dataset.adMode = 'adsense';
+        if (spec.badgeEl) spec.badgeEl.textContent = 'ADVERTISEMENT';
+      }
+
+      // Temporarily restore slots hidden solely due to a prior fit check so resize-up can re-evaluate
+      if (spec.slotEl.dataset.fitHidden === 'true') {
+        spec.slotEl.hidden = false;
+        delete spec.slotEl.dataset.fitHidden;
+      }
+
+      const expected = getExpectedSlotSize(spec.key);
+      const mountedSize = mountedAdSenseSlots[spec.key];
+      const requiredWidth = mountedSize ? mountedSize.width : expected.width;
+      const requiredHeight = mountedSize ? mountedSize.height : expected.height;
+
+      // If CSS media query hides the slot, leave it untouched until a future resize reveals it
+      if (!isElementVisible(spec.slotEl)) continue;
+
+      // Hide the slot cleanly if the full creative cannot fit without clipping
+      if (!canSlotFitCreative(spec.key, spec.slotEl, spec.frameEl, requiredWidth, requiredHeight)) {
+        spec.slotEl.hidden = true;
+        spec.slotEl.dataset.fitHidden = 'true';
+        continue;
+      }
+
+      if (currentMode === 'adsense' && !mountedSize) {
+        const ins = document.createElement('ins');
+        ins.className = 'adsbygoogle';
+        ins.style.display = 'inline-block';
+        ins.style.width = `${expected.width}px`;
+        ins.style.height = `${expected.height}px`;
+        ins.setAttribute('data-ad-client', activeAdSenseConfig.clientId);
+        ins.setAttribute('data-ad-slot', String(spec.slotId));
+        ins.dataset.adUnitSize = `${expected.width}x${expected.height}`;
+        spec.frameEl.replaceChildren(ins);
+        mountedAdSenseSlots[spec.key] = { width: expected.width, height: expected.height };
+
+        try {
+          (window.adsbygoogle = window.adsbygoogle || []).push({});
+        } catch {
+          // Ignore AdSense push errors when blocked by client extensions
+        }
+      }
+    }
+  }
+
+  function scheduleSlotSync() {
+    if (resizeSyncScheduled) return;
+    resizeSyncScheduled = true;
+    const run = () => {
+      resizeSyncScheduled = false;
+      syncSlotsForViewport();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 16);
+    }
+  }
+
   function mountAdSenseUnits(config) {
     if (!config || !config.clientId) {
       renderMockAds();
@@ -301,6 +448,22 @@
 
     currentMode = 'adsense';
     activeCreatives = { side: null, bottom: null };
+    activeAdSenseConfig = config;
+    mountedAdSenseSlots = { side: null, bottom: null };
+
+    // Clear any previously rendered mock creatives before mounting AdSense units
+    for (const key of ['side', 'bottom']) {
+      const slotEl = document.getElementById(`ad-slot-${key}`);
+      const frameEl = document.getElementById(`ad-frame-${key}`);
+      if (slotEl) {
+        delete slotEl.dataset.creativeId;
+        delete slotEl.dataset.fitHidden;
+        slotEl.hidden = !(config.slots && config.slots[key]);
+      }
+      if (frameEl) {
+        frameEl.replaceChildren();
+      }
+    }
 
     // Inject AdSense script tag once if not already present
     const existingScript = document.querySelector('script[data-adsense-loader="true"]');
@@ -313,53 +476,7 @@
       document.head.appendChild(script);
     }
 
-    const slotSpecs = [
-      {
-        slotEl: document.getElementById('ad-slot-side'),
-        frameEl: document.getElementById('ad-frame-side'),
-        badgeEl: document.getElementById('ad-badge-side'),
-        slotId: config.slots && config.slots.side,
-        width: '160px',
-        height: '600px',
-      },
-      {
-        slotEl: document.getElementById('ad-slot-bottom'),
-        frameEl: document.getElementById('ad-frame-bottom'),
-        badgeEl: document.getElementById('ad-badge-bottom'),
-        slotId: config.slots && config.slots.bottom,
-        width: '100%',
-        height: '90px',
-      },
-    ];
-
-    for (const spec of slotSpecs) {
-      if (!spec.slotEl || !spec.frameEl) continue;
-      if (!spec.slotId) {
-        spec.slotEl.hidden = true;
-        continue;
-      }
-      spec.slotEl.hidden = false;
-      spec.slotEl.dataset.adMode = 'adsense';
-      if (spec.badgeEl) spec.badgeEl.textContent = 'ADVERTISEMENT';
-
-      // Only push an AdSense unit if the responsive slot is currently visible
-      if (!isElementVisible(spec.slotEl)) continue;
-
-      const ins = document.createElement('ins');
-      ins.className = 'adsbygoogle';
-      ins.style.display = 'inline-block';
-      ins.style.width = spec.width;
-      ins.style.height = spec.height;
-      ins.setAttribute('data-ad-client', config.clientId);
-      ins.setAttribute('data-ad-slot', String(spec.slotId));
-      spec.frameEl.replaceChildren(ins);
-
-      try {
-        (window.adsbygoogle = window.adsbygoogle || []).push({});
-      } catch {
-        // Ignore AdSense push errors when blocked by client extensions
-      }
-    }
+    syncSlotsForViewport();
   }
 
   async function initAds() {
@@ -369,7 +486,7 @@
       return;
     }
 
-    // Immediate render on localhost or ?ads=mock so there is zero layout shift (CLS = 0)
+    // Immediate render on localhost (when not overridden) so there is zero layout shift (CLS = 0)
     if (queryOverride === 'mock' || isLocalhostEnvironment()) {
       currentMode = 'mock';
       renderMockAds();
@@ -379,19 +496,20 @@
       const res = await fetch('/api/ad-config');
       if (!res.ok) return;
       const cfg = await res.json();
+      // Server-side ADS_ENABLED=false always takes precedence over preview query parameters
       if (!cfg.enabled || cfg.provider === 'disabled') {
-        if (queryOverride !== 'mock') {
-          disableAllAdSlots();
-        }
+        disableAllAdSlots();
         return;
       }
-      if (cfg.provider === 'adsense' && queryOverride !== 'mock' && !isLocalhostEnvironment()) {
+      if (cfg.provider === 'adsense' && queryOverride !== 'mock') {
         mountAdSenseUnits(cfg);
         return;
       }
       if (currentMode !== 'mock' || !activeCreatives.side || !activeCreatives.bottom) {
         currentMode = 'mock';
         renderMockAds();
+      } else {
+        syncSlotsForViewport();
       }
     } catch {
       // Offline / local fallback: ensure mock ads remain rendered on localhost
@@ -401,10 +519,20 @@
     }
   }
 
+  window.addEventListener('resize', scheduleSlotSync);
+  if (typeof ResizeObserver === 'function') {
+    const roomEl = document.querySelector('.casino-room');
+    if (roomEl) {
+      const ro = new ResizeObserver(() => scheduleSlotSync());
+      ro.observe(roomEl);
+    }
+  }
+
   window.HighRollerAds = {
     MOCK_ADS,
     getMode: () => currentMode,
     getActiveCreatives: () => ({ ...activeCreatives }),
+    getMountedAdSenseSlots: () => ({ ...mountedAdSenseSlots }),
     refreshMockAds: (rng) => {
       if (currentMode === 'disabled') return;
       currentMode = 'mock';

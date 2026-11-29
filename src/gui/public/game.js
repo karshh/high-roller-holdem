@@ -1063,6 +1063,7 @@
       skipPlaybackHadFocus = true;
     }
     skipCurrentPlayback = true;
+    resetCameraZoom({ immediate: true });
     if (typeof activeDelayCancel === 'function') {
       activeDelayCancel();
     }
@@ -1077,6 +1078,7 @@
   const elPotsToggleBtn = document.getElementById('pots-toggle-btn');
   const elPickOpponentsBtn = document.getElementById('pick-opponents-btn');
   const elSpeedToggleBtn = document.getElementById('speed-toggle-btn');
+  const elCameraZoomToggleBtn = document.getElementById('camera-zoom-toggle-btn');
   const elSkipPlaybackBtn = document.getElementById('skip-playback-btn');
 
   // Hidable Table Pots Window Elements
@@ -1092,6 +1094,8 @@
   const elBtnCancelOpps = document.getElementById('btn-cancel-opponents');
   const elBtnRandomOpps = document.getElementById('btn-random-opponents');
   const elBtnConfirmOpps = document.getElementById('btn-confirm-opponents');
+  const elModalRulesCue = document.getElementById('modal-rules-cue');
+  const elPredealRulesCue = document.getElementById('predeal-rules-cue');
 
   const elDealerBubble = document.getElementById('dealer-speech-bubble');
   const elDealerBubbleText = document.getElementById('dealer-bubble-text');
@@ -1128,6 +1132,282 @@
   const elHistoryDrawer = document.getElementById('history-drawer');
   const elDrawerClose = document.getElementById('drawer-close');
   const elDrawerContent = document.getElementById('drawer-content');
+
+  // Cinematic Opponent-Turn Camera Rig Elements & State
+  const CAMERA_ZOOM_STORAGE_KEY = 'high_roller_camera_zoom';
+  const elPovViewport = document.querySelector('.pov-viewport');
+  const elPovPerspective = document.querySelector('.pov-perspective-container');
+  const elTableCamera = document.getElementById('table-camera');
+  const elTableScene = document.querySelector('.table-scene');
+  const elPlayerPovArea = document.querySelector('.player-pov-area');
+  let tableBaseScale = 1;
+  let lastFittedVpW = 0;
+  let lastFittedVpH = 0;
+  let cameraFocusedOppId = null;
+  let activeThinkingOppId = null;
+  let cameraTransitionStartTime = 0;
+  let cameraTransitionEndTime = 0;
+
+  function readSavedCameraZoomPreference() {
+    try {
+      const saved = window.localStorage ? window.localStorage.getItem(CAMERA_ZOOM_STORAGE_KEY) : null;
+      if (saved === 'false') return false;
+      if (saved === 'true') return true;
+    } catch {
+      // Ignore blocked storage
+    }
+    return true;
+  }
+
+  function writeSavedCameraZoomPreference(enabled) {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(CAMERA_ZOOM_STORAGE_KEY, String(Boolean(enabled)));
+      }
+    } catch {
+      // Ignore blocked storage
+    }
+  }
+
+  let cameraZoomEnabled = readSavedCameraZoomPreference();
+
+  function syncCameraZoomToggleUI(enabled) {
+    const isEnabled = Boolean(enabled);
+    if (!elCameraZoomToggleBtn) return;
+    elCameraZoomToggleBtn.textContent = isEnabled ? '🎥 Zoom: On' : '🎥 Zoom: Off';
+    elCameraZoomToggleBtn.setAttribute('aria-pressed', String(isEnabled));
+    elCameraZoomToggleBtn.dataset.zoomEnabled = String(isEnabled);
+    elCameraZoomToggleBtn.classList.toggle('active', isEnabled);
+    elCameraZoomToggleBtn.title = isEnabled
+      ? 'Disable opponent turn camera zoom (Z)'
+      : 'Enable opponent turn camera zoom (Z)';
+  }
+
+  function setCameraZoomEnabled(enabled) {
+    cameraZoomEnabled = Boolean(enabled);
+    writeSavedCameraZoomPreference(cameraZoomEnabled);
+    syncCameraZoomToggleUI(cameraZoomEnabled);
+    if (!cameraZoomEnabled) {
+      resetCameraZoom();
+    } else if (isPlayingTurns && activeThinkingOppId && !skipCurrentPlayback) {
+      focusCameraOnOpponent(activeThinkingOppId);
+    }
+    return cameraZoomEnabled;
+  }
+
+  syncCameraZoomToggleUI(cameraZoomEnabled);
+  if (elCameraZoomToggleBtn) {
+    elCameraZoomToggleBtn.addEventListener('click', () => {
+      ensureAudio();
+      setCameraZoomEnabled(!cameraZoomEnabled);
+    });
+  }
+
+  function getCameraTransitionMs(baseMs, immediate = false) {
+    if (immediate || skipCurrentPlayback) return 0;
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      return 0;
+    }
+    const speed = getTurnSpeedMultiplier();
+    if (speed <= 0) return 0;
+    return Math.max(0, Math.round(baseMs * speed));
+  }
+
+  function applyCameraDuration(durationMs) {
+    const cssVal = `${durationMs}ms`;
+    if (elTableCamera) {
+      elTableCamera.style.setProperty('--camera-zoom-duration', cssVal);
+      elTableCamera.classList.toggle('camera-instant', durationMs <= 0);
+    }
+    if (elPovViewport) {
+      elPovViewport.style.setProperty('--camera-zoom-duration', cssVal);
+    }
+  }
+
+  function clearFocusedSeatClasses() {
+    document.querySelectorAll('.character-container.camera-focused').forEach((el) => {
+      el.classList.remove('camera-focused');
+    });
+  }
+
+  function syncTableSceneLayout(vpRect) {
+    if (!elTableScene || !vpRect || vpRect.width <= 0 || vpRect.height <= 0) return;
+    const availW = Math.max(200, vpRect.width - 12);
+    const availH = Math.max(120, vpRect.height - 12);
+    // Projected 3D table spans ~1115px wide; overhead stack (name+stack card + speech bubble above dealer at -230px)
+    // to table rail bottom (+450px) spans ~690px tall so chat bubbles & nameplates are NEVER cut off by top-nav!
+    const scaleX = availW / 1140;
+    const scaleY = availH / 700;
+    const scale = Math.max(0.20, Math.min(1, scaleX, scaleY));
+    tableBaseScale = scale;
+    lastFittedVpW = vpRect.width;
+    lastFittedVpH = vpRect.height;
+
+    // Shift downward proportionally so overhead nameplate + speech bubble above Dealer/Top seats stay well below top-nav
+    const marginTop = Math.round(180 * scale);
+    elTableScene.style.transform = `scale(${scale.toFixed(4)})`;
+    elTableScene.style.marginTop = '0px';
+    if (elTableCamera) {
+      elTableCamera.style.marginTop = `${marginTop}px`;
+    }
+  }
+
+  function focusCameraOnOpponent(oppId, options = {}) {
+    if (!cameraZoomEnabled) return;
+    if (!elPovViewport || !elPovPerspective || !elTableCamera || !elTableScene) return;
+    const seatEl = findSeatContainerByOppId(oppId);
+    if (!seatEl) return;
+
+    const vpRect = elPovViewport.getBoundingClientRect();
+    if (vpRect.width <= 0 || vpRect.height <= 0) return;
+
+    // Synchronize responsive scene scale before measuring if a HUD reflow (e.g. wrapped dialogue) just changed viewport height
+    if (Math.abs(vpRect.width - lastFittedVpW) > 0.5 || Math.abs(vpRect.height - lastFittedVpH) > 0.5) {
+      syncTableSceneLayout(vpRect);
+    }
+
+    const perspRect = elPovPerspective.getBoundingClientRect();
+    const immediate = Boolean(options.immediate);
+    const isReframingSameSeat = Boolean(options.preserveTransition && cameraFocusedOppId === oppId);
+    const fullDurationMs = getCameraTransitionMs(480, immediate);
+    let durationMs = fullDurationMs;
+    if (isReframingSameSeat && fullDurationMs > 0) {
+      const now = performance.now();
+      const elapsed = now - cameraTransitionStartTime;
+      const remaining = Math.round(cameraTransitionEndTime - now);
+      if (remaining > 0) {
+        durationMs = elapsed <= 80 ? fullDurationMs : Math.max(180, remaining);
+      } else {
+        durationMs = getCameraTransitionMs(220, false);
+      }
+    }
+
+    // Measure untransformed center of .table-camera in .pov-viewport coordinates
+    const camCx = perspRect.left - vpRect.left + elTableCamera.offsetLeft + elTableCamera.offsetWidth / 2;
+    const camCy = perspRect.top - vpRect.top + elTableCamera.offsetTop + elTableCamera.offsetHeight / 2;
+
+    // Measure target opponent (overhead nameplate + speech bubble + avatar + chair) in .table-scene local coords
+    const overheadEl = seatEl.querySelector('.seat-overhead-stack');
+    const nameplateEl = seatEl.querySelector('.character-nameplate');
+    const bubbleEl = seatEl.querySelector('.opponent-bubble');
+    const overheadH = Math.max(108, overheadEl ? overheadEl.offsetHeight : 114);
+    const localTop = seatEl.offsetTop - 12 - overheadH - 4;
+    const localBottom = seatEl.offsetTop + Math.max(146, seatEl.offsetHeight) + 18;
+    const localSubjectH = Math.max(220, localBottom - localTop);
+    const localOverheadW = Math.max(
+      overheadEl ? overheadEl.offsetWidth : 0,
+      nameplateEl ? nameplateEl.offsetWidth : 0,
+      bubbleEl ? bubbleEl.offsetWidth : 0,
+    );
+    const localSubjectW = Math.max(172, seatEl.offsetWidth, localOverheadW);
+    const localCenterX = seatEl.offsetLeft; // horizontal center because seats use transform: translateX(-50%)
+    const localCenterY = (localTop + localBottom) / 2;
+
+    const sceneCenterX = elTableScene.offsetWidth / 2;
+    const sceneCenterY = elTableScene.offsetHeight / 2;
+    const dx = (localCenterX - sceneCenterX) * tableBaseScale;
+    const dy = (localCenterY - sceneCenterY) * tableBaseScale;
+
+    // Safe viewport band strictly between top nav and foreground player cards
+    const rawPlayerH = elPlayerPovArea ? elPlayerPovArea.getBoundingClientRect().height : 95;
+    const bottomReserve = Math.min(vpRect.height * 0.34, rawPlayerH) + 8;
+    const topPad = 10;
+    const sidePad = 12;
+    const fullX0 = sidePad;
+    const fullX1 = vpRect.width - sidePad;
+    const fullY0 = topPad;
+    const fullY1 = vpRect.height - bottomReserve;
+
+    const baseSubjectW = localSubjectW * tableBaseScale;
+    const baseSubjectH = localSubjectH * tableBaseScale;
+    const minZoom = 1.15;
+    const maxZoom = vpRect.width < 660 ? 1.85 : 1.65;
+
+    const evaluateRegion = (x0, y0, x1, y1, preferViewportCenterX) => {
+      const rw = x1 - x0;
+      const rh = y1 - y0;
+      if (rw <= 0 || rh <= 0 || baseSubjectW <= 0 || baseSubjectH <= 0) return null;
+      const fitZoom = Math.min(maxZoom, rw / baseSubjectW, rh / baseSubjectH);
+      if (fitZoom < minZoom) return null;
+      const halfW = (baseSubjectW * fitZoom) / 2;
+      const minGoalX = x0 + halfW;
+      const maxGoalX = x1 - halfW;
+      const idealX = vpRect.width / 2;
+      const goalX =
+        preferViewportCenterX && idealX >= minGoalX && idealX <= maxGoalX ? idealX : (x0 + x1) / 2;
+      const goalY = (y0 + y1) / 2;
+      return { zoom: fitZoom, goalX, goalY };
+    };
+
+    let chosen = null;
+    const potsOpen = Boolean(elPotsWindow && elPotsWindow.classList.contains('open'));
+    if (potsOpen) {
+      // Use untransformed layout bounds relative to .pov-viewport so reopening Table Pots mid-turn
+      // frames against its final settled box rather than its opening translateX/scale transition.
+      let potsRight;
+      let potsBottom;
+      if (elPotsWindow.offsetParent === elPovViewport) {
+        potsRight = Math.max(0, elPotsWindow.offsetLeft + elPotsWindow.offsetWidth);
+        potsBottom = Math.max(0, elPotsWindow.offsetTop + elPotsWindow.offsetHeight);
+      } else {
+        const potsRect = elPotsWindow.getBoundingClientRect();
+        potsRight = Math.max(0, potsRect.right - vpRect.left);
+        potsBottom = Math.max(0, potsRect.bottom - vpRect.top);
+      }
+      const sideCandidate = evaluateRegion(potsRight + 10, fullY0, fullX1, fullY1, true);
+      const belowCandidate = evaluateRegion(fullX0, potsBottom + 10, fullX1, fullY1, true);
+      if (sideCandidate && belowCandidate) {
+        chosen = sideCandidate.zoom >= belowCandidate.zoom - 0.08 ? sideCandidate : belowCandidate;
+      } else {
+        chosen = sideCandidate || belowCandidate;
+      }
+    } else {
+      chosen = evaluateRegion(fullX0, fullY0, fullX1, fullY1, true);
+    }
+
+    if (!chosen) {
+      // Subject cannot fit cleanly beside or below Table Pots -> keep wide camera for this turn
+      resetCameraZoom({ immediate });
+      return;
+    }
+
+    applyCameraDuration(durationMs);
+    if (!isReframingSameSeat) {
+      cameraTransitionStartTime = performance.now();
+      cameraTransitionEndTime = cameraTransitionStartTime + durationMs;
+    }
+
+    const { zoom, goalX, goalY } = chosen;
+    const tx = goalX - camCx - dx * zoom;
+    const ty = goalY - camCy - dy * zoom;
+
+    cameraFocusedOppId = oppId;
+    clearFocusedSeatClasses();
+    seatEl.classList.add('camera-focused');
+    elTableCamera.classList.add('is-zoomed');
+    elTableCamera.dataset.cameraState = 'focused';
+    elTableCamera.dataset.focusedOppId = oppId;
+    elTableCamera.dataset.cameraZoom = zoom.toFixed(2);
+    elTableCamera.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0px) scale(${zoom.toFixed(4)})`;
+    elPovViewport.classList.add('camera-zoomed');
+  }
+
+  function resetCameraZoom(options = {}) {
+    if (!elTableCamera || !elPovViewport) return;
+    const durationMs = getCameraTransitionMs(460, Boolean(options.immediate));
+    applyCameraDuration(durationMs);
+
+    cameraFocusedOppId = null;
+    cameraTransitionStartTime = performance.now();
+    cameraTransitionEndTime = cameraTransitionStartTime + durationMs;
+    clearFocusedSeatClasses();
+    elTableCamera.classList.remove('is-zoomed');
+    elTableCamera.dataset.cameraState = 'idle';
+    elTableCamera.dataset.focusedOppId = '';
+    elTableCamera.dataset.cameraZoom = '1';
+    elTableCamera.style.transform = 'translate3d(0px, 0px, 0px) scale(1)';
+    elPovViewport.classList.remove('camera-zoomed');
+  }
 
   function syncSoundToggleUI(muted) {
     const isMuted = Boolean(muted);
@@ -1248,6 +1528,9 @@
     if (elPotsToggleBtn) {
       elPotsToggleBtn.classList.toggle('active', shouldOpen);
     }
+    if (isPlayingTurns && activeThinkingOppId && cameraZoomEnabled && !skipCurrentPlayback) {
+      focusCameraOnOpponent(activeThinkingOppId, { preserveTransition: Boolean(cameraFocusedOppId) });
+    }
   }
 
   if (elPotsToggleBtn) {
@@ -1273,6 +1556,7 @@
 
   function openOpponentDialog(allowCancel) {
     if (!elOppModalOverlay) return;
+    resetCameraZoom({ immediate: true });
     if (elBtnCancelOpps) {
       elBtnCancelOpps.hidden = !allowCancel;
     }
@@ -1415,16 +1699,48 @@
     });
   }
 
+  function computeHandPayoutsBySeat(state) {
+    const payouts = {};
+    if (!state || !state.outcome) {
+      return payouts;
+    }
+    const pots = Array.isArray(state.outcome.pots) ? state.outcome.pots : [];
+    if (pots.length > 0) {
+      pots.forEach((potEntry) => {
+        (potEntry.winners || []).forEach((winner) => {
+          if (winner && typeof winner.id === 'string' && typeof winner.amount === 'number') {
+            payouts[winner.id] = (payouts[winner.id] || 0) + winner.amount;
+          }
+        });
+      });
+    } else if (typeof state.outcome.playerPayout === 'number' && state.outcome.playerPayout > 0) {
+      payouts.player = state.outcome.playerPayout;
+    }
+    return payouts;
+  }
+
   // Render Hidable Table Pots & Stacks Window
   function renderPotsWindow(state, liveOverrides = null) {
     if (!elPotsWindowBody || !elPotsWindowTotal) return;
     const currentPot = liveOverrides && typeof liveOverrides.pot === 'number' ? liveOverrides.pot : state.pot;
     elPotsWindowTotal.textContent = `Pot: $${currentPot}`;
 
+    const isSettled = !liveOverrides && Boolean(state && state.outcome);
+    const handPayouts = isSettled ? computeHandPayoutsBySeat(state) : null;
+    const formatHandPayoutCell = (seatId) => {
+      if (!isSettled) {
+        return '<span class="pots-val payout" data-col="hand-payout">—</span>';
+      }
+      const amt = handPayouts[seatId] || 0;
+      const cls = amt > 0 ? 'pots-val payout has-payout' : 'pots-val payout';
+      return `<span class="${cls}" data-col="hand-payout">$${amt}</span>`;
+    };
+
     const rows = [];
     (state.opponents || []).forEach((opp) => {
       const ov = liveOverrides && liveOverrides.opponents ? liveOverrides.opponents[opp.id] : null;
       const inPot = ov && typeof ov.handContribution === 'number' ? ov.handContribution : opp.handContribution || 0;
+      const totalWon = ov && typeof ov.totalPotWon === 'number' ? ov.totalPotWon : opp.totalPotWon || 0;
       const chips = ov && typeof ov.chips === 'number' ? ov.chips : opp.chips;
       const folded = ov && typeof ov.folded === 'boolean' ? ov.folded : opp.folded;
       const thinking = Boolean(ov && ov.thinking);
@@ -1437,15 +1753,16 @@
         : '';
 
       rows.push(`
-        <div class="pots-row ${statusClass}">
+        <div class="pots-row ${statusClass}" data-seat-id="${opp.id}">
           <span class="pots-player-name pots-player-cell">
             <span class="pots-status-dot ${statusClass}"></span>
             <span class="pots-player-label" title="${opp.shortName}">${opp.emoji} ${opp.shortName}</span>
             ${posPill}
           </span>
-          <span class="pots-val in-pot">$${inPot}</span>
-          <span class="pots-val won">$${opp.totalPotWon || 0}</span>
-          <span class="pots-val stack">$${chips}</span>
+          <span class="pots-val in-pot" data-col="in-pot">$${inPot}</span>
+          ${formatHandPayoutCell(opp.id)}
+          <span class="pots-val won" data-col="session-winnings">$${totalWon}</span>
+          <span class="pots-val stack" data-col="stack">$${chips}</span>
         </div>
       `);
     });
@@ -1454,21 +1771,26 @@
       liveOverrides && typeof liveOverrides.playerHandContribution === 'number'
         ? liveOverrides.playerHandContribution
         : state.playerHandContribution || 0;
+    const playerTotalWon =
+      liveOverrides && typeof liveOverrides.playerTotalPotWon === 'number'
+        ? liveOverrides.playerTotalPotWon
+        : state.playerTotalPotWon || 0;
     const playerChips =
       liveOverrides && typeof liveOverrides.playerChips === 'number' ? liveOverrides.playerChips : state.playerChips;
     const pPos = state.playerPosition || 'BTN';
     const pPosPill = `<span class="pos-badge pos-badge-sm pots-pos-pill pos-${pPos.toLowerCase()}" title="${state.playerPositionLabel || pPos}">${pPos}</span>`;
 
     rows.push(`
-      <div class="pots-row is-you">
+      <div class="pots-row is-you" data-seat-id="player">
         <span class="pots-player-name pots-player-cell">
           <span class="pots-status-dot active"></span>
           <span class="pots-player-label" title="You">👤 You</span>
           ${pPosPill}
         </span>
-        <span class="pots-val in-pot">$${playerInPot}</span>
-        <span class="pots-val won">$${state.playerTotalPotWon || 0}</span>
-        <span class="pots-val stack">$${playerChips}</span>
+        <span class="pots-val in-pot" data-col="in-pot">$${playerInPot}</span>
+        ${formatHandPayoutCell('player')}
+        <span class="pots-val won" data-col="session-winnings">$${playerTotalWon}</span>
+        <span class="pots-val stack" data-col="stack">$${playerChips}</span>
       </div>
     `);
 
@@ -1847,12 +2169,16 @@
     }
   }
 
-  function lockActionsDuringTurns(message) {
+  function lockActionsDuringTurns(message, options = {}) {
     activeHotkeys = {};
     elActionPromptTitle.textContent = message;
-    elActionButtonsGroup.querySelectorAll('button').forEach((btn) => {
-      btn.disabled = true;
-    });
+    if (options.clearButtons) {
+      elActionButtonsGroup.innerHTML = '';
+    } else {
+      elActionButtonsGroup.querySelectorAll('button').forEach((btn) => {
+        btn.disabled = true;
+      });
+    }
     if (elPickOpponentsBtn) elPickOpponentsBtn.disabled = true;
     if (elBtnRandomOpps) elBtnRandomOpps.disabled = true;
     if (elBtnConfirmOpps) elBtnConfirmOpps.disabled = true;
@@ -1892,6 +2218,26 @@
     });
   }
 
+  function formatPreflopRankFromCards(cards) {
+    if (!Array.isArray(cards) || cards.length < 2) return null;
+    const [first, second] = cards;
+    if (!first || !second || !first.value || !second.value) return null;
+    if (first.value === second.value) {
+      return `Pocket Pair of ${first.value}s`;
+    }
+    return `High Card ${first.numeric > second.numeric ? first.value : second.value}`;
+  }
+
+  function renderPlayerHandRank(rankText, equalCategoryDetail = null) {
+    if (!elPlayerHandRank) return;
+    if (rankText) {
+      const detail = equalCategoryDetail ? ` (${equalCategoryDetail})` : '';
+      elPlayerHandRank.textContent = `Your Hand: ${rankText}${detail}`;
+    } else {
+      elPlayerHandRank.textContent = 'Texas Hold’em';
+    }
+  }
+
   async function playTurnSequenceAndRender(nextState, playerAction) {
     if (Array.isArray(nextState.opponents)) {
       mountOpponentSeats(nextState.opponents);
@@ -1902,6 +2248,7 @@
     if (!Array.isArray(events) || events.length === 0) {
       isPlayingTurns = false;
       skipCurrentPlayback = false;
+      resetCameraZoom({ immediate: true });
       if (elSkipPlaybackBtn) elSkipPlaybackBtn.hidden = true;
       isActionLocked = false;
       renderState(nextState);
@@ -1912,20 +2259,41 @@
     if (nextState.stage !== 'select_opponents') {
       closeOpponentDialog();
     }
+    renderBettingRulesCue(nextState);
+
+    const isNewHandStart = !currentState || nextState.handCount !== currentState.handCount;
+    const isLeavingShowdown = Boolean(
+      currentState && (currentState.stage === 'hand_over' || currentState.stage === 'game_over'),
+    );
 
     isPlayingTurns = true;
     skipCurrentPlayback = false;
     skipPlaybackHadFocus = false;
-    lockActionsDuringTurns('Opponents are making their decisions...');
+    lockActionsDuringTurns(
+      isLeavingShowdown ? 'Dealing new hand — opponents are acting...' : 'Opponents are making their decisions...',
+      { clearButtons: isLeavingShowdown },
+    );
     if (elSkipPlaybackBtn) {
       elSkipPlaybackBtn.hidden = false;
       elSkipPlaybackBtn.disabled = false;
     }
 
-    // If a new hand just started (e.g. clicking Easy or Play Again), clear old bubbles/board & deal player cards right away
-    const isNewHandStart = !currentState || nextState.handCount !== currentState.handCount;
+    const snapOpps = nextState.turnStartOpponents || {};
+
+    // If a new hand just started (e.g. clicking Easy or Play Again), clear old bubbles/badges/board & deal player cards right away
     if (isNewHandStart) {
-      document.querySelectorAll('.opponent-bubble').forEach((b) => b.classList.remove('active', 'thinking'));
+      if (elSessionSummaryPanel) {
+        elSessionSummaryPanel.hidden = true;
+      }
+      document.querySelectorAll('.opponent-bubble').forEach((b) => {
+        b.classList.remove('active', 'thinking');
+        const txt = b.querySelector('.speech-text');
+        if (txt) txt.textContent = '';
+      });
+      if (elDealerBubble && elDealerBubbleText) {
+        elDealerBubbleText.textContent = `Hand #${nextState.handCount} (You: ${nextState.playerPosition}). Blinds posted ($${nextState.smallBlind}/$${nextState.bigBlind}).`;
+        elDealerBubble.classList.add('active');
+      }
       elHandCount.textContent = nextState.handCount || 1;
       elDifficulty.textContent = nextState.mode ? nextState.mode.toUpperCase() : 'Selecting';
       elStreetBanner.textContent = 'PRE-FLOP';
@@ -1943,9 +2311,41 @@
           ${renderCardHTML(nextState.playerCards[0])}
           ${renderCardHTML(nextState.playerCards[1])}
         `;
+        const preflopRank =
+          typeof nextState.turnStartPlayerRank === 'string' && nextState.turnStartPlayerRank.length > 0
+            ? nextState.turnStartPlayerRank
+            : formatPreflopRankFromCards(nextState.playerCards);
+        renderPlayerHandRank(preflopRank, null);
+      } else {
+        renderPlayerHandRank(null, null);
       }
       (nextState.opponents || []).forEach((opp) => {
+        const elContainer = findSeatContainerByOppId(opp.id);
+        const elNameplate = findNameplateByOppId(opp.id);
+        const elAvatar = document.getElementById(`opp-avatar-${opp.id}`);
+        const elActionBadge = document.getElementById(`opp-action-${opp.id}`);
         const elCards = document.getElementById(`opp-cards-container-${opp.id}`);
+        const snap = snapOpps[opp.id];
+        const initialAction = snap && typeof snap.lastAction === 'string' && snap.lastAction.length > 0 ? snap.lastAction : null;
+
+        if (elContainer) {
+          elContainer.classList.remove('folded', 'is-thinking');
+        }
+        if (elNameplate) {
+          elNameplate.classList.remove('folded', 'is-thinking');
+        }
+        if (elAvatar) {
+          elAvatar.className = 'avatar opponent-avatar neutral';
+        }
+        if (elActionBadge) {
+          if (initialAction) {
+            elActionBadge.textContent = initialAction;
+            elActionBadge.className = `opp-action-badge visible ${getActionBadgeClass(initialAction)}`;
+          } else {
+            elActionBadge.textContent = '';
+            elActionBadge.className = 'opp-action-badge';
+          }
+        }
         if (elCards) {
           elCards.classList.remove('folded');
           elCards.innerHTML = `
@@ -1957,6 +2357,12 @@
     }
 
     const startPot = typeof nextState.turnStartPot === 'number' ? nextState.turnStartPot : nextState.pot;
+    const prevOppById = {};
+    if (currentState && Array.isArray(currentState.opponents)) {
+      currentState.opponents.forEach((o) => {
+        prevOppById[o.id] = o;
+      });
+    }
     const livePots = {
       pot: startPot,
       playerChips:
@@ -1967,14 +2373,26 @@
         typeof nextState.turnStartPlayerContribution === 'number'
           ? nextState.turnStartPlayerContribution
           : nextState.playerHandContribution || 0,
+      playerTotalPotWon:
+        typeof nextState.turnStartPlayerTotalPotWon === 'number'
+          ? nextState.turnStartPlayerTotalPotWon
+          : currentState && typeof currentState.playerTotalPotWon === 'number'
+            ? currentState.playerTotalPotWon
+            : nextState.playerTotalPotWon || 0,
       opponents: {},
     };
-    const snapOpps = nextState.turnStartOpponents || {};
     (nextState.opponents || []).forEach((opp) => {
       const snap = snapOpps[opp.id];
+      const prevOpp = prevOppById[opp.id];
       livePots.opponents[opp.id] = {
         chips: snap ? snap.chips : opp.chips,
         handContribution: snap ? snap.handContribution : opp.handContribution || 0,
+        totalPotWon:
+          snap && typeof snap.totalPotWon === 'number'
+            ? snap.totalPotWon
+            : prevOpp && typeof prevOpp.totalPotWon === 'number'
+              ? prevOpp.totalPotWon
+              : opp.totalPotWon || 0,
         folded: snap ? snap.folded : opp.folded,
         thinking: false,
       };
@@ -2014,55 +2432,73 @@
         ? currentState.streetName
         : 'Pre-flop';
 
-    for (const event of events) {
-      if (event.streetName && lastRenderedStreet && event.streetName !== lastRenderedStreet) {
-        lastRenderedStreet = event.streetName;
-        // Clear old opponent speech bubbles for the new runout street
-        document.querySelectorAll('.opponent-bubble').forEach((b) => {
-          b.classList.remove('active', 'thinking');
-        });
-        elStreetBanner.textContent = event.streetName.toUpperCase();
-        elHudStreetStatus.textContent = `Street: ${event.streetName}`;
-        if (Array.isArray(event.boardSnapshot)) {
-          for (let i = 0; i < 5; i++) {
-            const slot = document.getElementById(`slot-${i}`);
-            const cardData = event.boardSnapshot[i];
-            if (slot && cardData) {
-              slot.innerHTML = renderCardHTML(cardData);
+    try {
+      for (const event of events) {
+        if (event.streetName && lastRenderedStreet && event.streetName !== lastRenderedStreet) {
+          resetCameraZoom({ immediate: skipCurrentPlayback });
+          lastRenderedStreet = event.streetName;
+          // Clear old opponent speech bubbles for the new runout street
+          document.querySelectorAll('.opponent-bubble').forEach((b) => {
+            b.classList.remove('active', 'thinking');
+          });
+          elStreetBanner.textContent = event.streetName.toUpperCase();
+          elHudStreetStatus.textContent = `Street: ${event.streetName}`;
+          if (Array.isArray(event.boardSnapshot)) {
+            for (let i = 0; i < 5; i++) {
+              const slot = document.getElementById(`slot-${i}`);
+              const cardData = event.boardSnapshot[i];
+              if (slot && cardData) {
+                slot.innerHTML = renderCardHTML(cardData);
+              }
+            }
+            if (!skipCurrentPlayback) {
+              sfx.playCardFlip();
             }
           }
-          if (!skipCurrentPlayback) {
-            sfx.playCardFlip();
+          if (typeof event.playerRankSnapshot === 'string' && event.playerRankSnapshot.length > 0) {
+            renderPlayerHandRank(event.playerRankSnapshot, null);
           }
+          elDealerBubbleText.textContent = `${event.streetName} dealt! Opponents contest the side pot...`;
+          elDealerBubble.classList.add('active');
+          elSpeakerName.textContent = 'DEALER';
+          elSpeakerThumb.textContent = SPEAKER_ICONS.Dealer;
+          elDialogueMainText.textContent = `${event.streetName} dealt — remaining opponents play for the side pot.`;
+          await delay(450);
         }
-        elDealerBubbleText.textContent = `${event.streetName} dealt! Opponents contest the side pot...`;
-        elDealerBubble.classList.add('active');
-        elSpeakerName.textContent = 'DEALER';
-        elSpeakerThumb.textContent = SPEAKER_ICONS.Dealer;
-        elDialogueMainText.textContent = `${event.streetName} dealt — remaining opponents play for the side pot.`;
-        await delay(450);
+
+        setOpponentThinking(event);
+        activeThinkingOppId = event.opponentId;
+        if (livePots.opponents[event.opponentId]) {
+          livePots.opponents[event.opponentId].thinking = true;
+          renderPotsWindow(nextState, livePots);
+        }
+        if (!skipCurrentPlayback && cameraZoomEnabled) {
+          focusCameraOnOpponent(event.opponentId);
+        }
+
+        const thinkDurationMs = 1100 + Math.floor(Math.random() * 800); // 1.1s - 1.9s
+        await delay(thinkDurationMs);
+
+        activeThinkingOppId = null;
+        applyOpponentDecision(event, { suppressSfx: skipCurrentPlayback });
+        livePots.pot = event.potAfter;
+        const prevLiveOpp = livePots.opponents[event.opponentId];
+        livePots.opponents[event.opponentId] = {
+          chips: event.chipsAfter,
+          handContribution: event.handContributionAfter,
+          totalPotWon: prevLiveOpp ? prevLiveOpp.totalPotWon : 0,
+          folded: event.folded,
+          thinking: false,
+        };
+        renderPotsWindow(nextState, livePots);
+
+        // Once the opponent decides, smoothly zoom back out to the full table before the next seat or player's turn
+        resetCameraZoom({ immediate: skipCurrentPlayback });
+        await delay(650);
       }
-
-      setOpponentThinking(event);
-      if (livePots.opponents[event.opponentId]) {
-        livePots.opponents[event.opponentId].thinking = true;
-        if (currentState) renderPotsWindow(currentState, livePots);
-      }
-
-      const thinkDurationMs = 1100 + Math.floor(Math.random() * 800); // 1.1s - 1.9s
-      await delay(thinkDurationMs);
-
-      applyOpponentDecision(event, { suppressSfx: skipCurrentPlayback });
-      livePots.pot = event.potAfter;
-      livePots.opponents[event.opponentId] = {
-        chips: event.chipsAfter,
-        handContribution: event.handContributionAfter,
-        folded: event.folded,
-        thinking: false,
-      };
-      if (currentState) renderPotsWindow(currentState, livePots);
-
-      await delay(650);
+    } finally {
+      activeThinkingOppId = null;
+      resetCameraZoom({ immediate: true });
     }
 
     const wasSkipped = skipCurrentPlayback;
@@ -2088,10 +2524,49 @@
     }
   }
 
+  function buildBettingRulesCueHTML(state) {
+    const rules = state && state.bettingRules ? state.bettingRules : null;
+    const sb = rules && typeof rules.smallBlind === 'number' ? rules.smallBlind : state && typeof state.smallBlind === 'number' ? state.smallBlind : 5;
+    const bb = rules && typeof rules.bigBlind === 'number' ? rules.bigBlind : state && typeof state.bigBlind === 'number' ? state.bigBlind : 10;
+    const streetBets =
+      rules && Array.isArray(rules.streetBets) && rules.streetBets.length > 0
+        ? rules.streetBets
+        : [
+            { street: 'Pre-flop', bet: 10 },
+            { street: 'Flop', bet: 20 },
+            { street: 'Turn', bet: 30 },
+            { street: 'River', bet: 40 },
+          ];
+    const maxBetsOrRaises =
+      rules && typeof rules.maxBetsOrRaisesPerStreet === 'number' ? rules.maxBetsOrRaisesPerStreet : 1;
+    const streetText = streetBets.map((entry) => `$${entry.bet} ${entry.street}`).join(' / ');
+    const capText =
+      maxBetsOrRaises === 1
+        ? 'One bet or raise per street.'
+        : `Max ${maxBetsOrRaises} bets or raises per street.`;
+    return `<strong>Fixed-Limit Rules:</strong> $${sb}/$${bb} blinds • Fixed bets: ${streetText} • ${capText}`;
+  }
+
+  function renderBettingRulesCue(state) {
+    const html = buildBettingRulesCueHTML(state);
+    if (elModalRulesCue) {
+      elModalRulesCue.innerHTML = html;
+    }
+    if (elPredealRulesCue) {
+      const showPredealCue = Boolean(state && (state.stage === 'select_opponents' || state.stage === 'select_mode'));
+      elPredealRulesCue.innerHTML = html;
+      elPredealRulesCue.hidden = !showPredealCue;
+    }
+  }
+
   // Render Game State
   function renderState(state, options = {}) {
     const prevState = currentState;
     currentState = state;
+    if (!isPlayingTurns) {
+      resetCameraZoom({ immediate: true });
+    }
+    renderBettingRulesCue(state);
 
     if (elPickOpponentsBtn) {
       const pickerDisabled = isHandActiveStage(state.stage) || state.stage === 'game_over';
@@ -2202,15 +2677,10 @@
         <div class="card card-placeholder" id="player-card-2" aria-hidden="true"></div>
       `;
     }
-    if (state.playerCurrentRank) {
-      const detail =
-        state.outcome && state.outcome.result === 'win' && state.outcome.equalCategoryDetail
-          ? ` (${state.outcome.equalCategoryDetail})`
-          : '';
-      elPlayerHandRank.textContent = `Your Hand: ${state.playerCurrentRank}${detail}`;
-    } else {
-      elPlayerHandRank.textContent = 'Texas Hold’em';
-    }
+    renderPlayerHandRank(
+      state.playerCurrentRank,
+      state.outcome && state.outcome.result === 'win' ? state.outcome.equalCategoryDetail : null,
+    );
 
     // Dialogue Narration Panel
     const lastNarrative = state.narrative && state.narrative.length > 0 ? state.narrative[state.narrative.length - 1] : null;
@@ -2299,7 +2769,12 @@
   async function sendAction(action) {
     if (isActionLocked) return;
     isActionLocked = true;
-    lockActionsDuringTurns('Submitting action...');
+    const isLeavingShowdown =
+      Boolean(currentState && (currentState.stage === 'hand_over' || currentState.stage === 'game_over')) &&
+      (action === 'yes' || action === 'y' || action === 'again' || action === 'restart');
+    lockActionsDuringTurns(isLeavingShowdown ? 'Dealing new hand...' : 'Submitting action...', {
+      clearButtons: isLeavingShowdown,
+    });
     ensureAudio();
 
     try {
@@ -2369,14 +2844,28 @@
     }
 
     if (key === 'escape') {
-      if (elHistoryDrawer && elHistoryDrawer.classList.contains('open') && elHistoryDrawer.contains(document.activeElement)) {
+      const activeEl = document.activeElement;
+      const historyOpen = Boolean(elHistoryDrawer && elHistoryDrawer.classList.contains('open'));
+      const potsOpen = Boolean(elPotsWindow && elPotsWindow.classList.contains('open'));
+      const focusInHistoryDrawer = Boolean(activeEl && elHistoryDrawer && elHistoryDrawer.contains(activeEl));
+      const focusOnLogToggle = Boolean(
+        activeEl && elLogToggleBtn && (activeEl === elLogToggleBtn || elLogToggleBtn.contains(activeEl)),
+      );
+      const focusInPots = Boolean(activeEl && elPotsWindow && elPotsWindow.contains(activeEl));
+
+      if (historyOpen && (focusInHistoryDrawer || focusOnLogToggle)) {
         e.preventDefault();
         setHistoryDrawerOpen(false, { restoreFocus: true });
         return;
       }
-      if (elPotsWindow && elPotsWindow.classList.contains('open') && elPotsWindow.contains(document.activeElement)) {
+      if (potsOpen && focusInPots) {
         e.preventDefault();
         togglePotsWindow(false, { restoreFocus: true });
+        return;
+      }
+      if (historyOpen) {
+        e.preventDefault();
+        setHistoryDrawerOpen(false, { restoreFocus: false });
         return;
       }
     }
@@ -2388,6 +2877,11 @@
 
     if (key === 'p') {
       togglePotsWindow(undefined, { restoreFocus: true });
+      return;
+    }
+    if (key === 'z') {
+      ensureAudio();
+      setCameraZoomEnabled(!cameraZoomEnabled);
       return;
     }
     if (key === 's' && isPlayingTurns) {
@@ -2404,26 +2898,16 @@
 
   // Dynamically fit the 3D table scene against BOTH available viewport width and height
   // (prevents clipping on narrow portrait phones AND short landscape viewports like 844x390)
-  const elPovViewport = document.querySelector('.pov-viewport');
-  const elTableScene = document.querySelector('.table-scene');
-
   function fitTableScene() {
     if (!elPovViewport || !elTableScene) return;
     const vpRect = elPovViewport.getBoundingClientRect();
     if (vpRect.width <= 0 || vpRect.height <= 0) return;
 
-    const availW = Math.max(200, vpRect.width - 12);
-    const availH = Math.max(120, vpRect.height - 12);
-    // Projected 3D table spans ~1115px wide; overhead stack (name+stack card + speech bubble above dealer at -230px)
-    // to table rail bottom (+450px) spans ~690px tall so chat bubbles & nameplates are NEVER cut off by top-nav!
-    const scaleX = availW / 1140;
-    const scaleY = availH / 700;
-    const scale = Math.max(0.20, Math.min(1, scaleX, scaleY));
-
-    // Shift downward proportionally so overhead nameplate + speech bubble above Dealer/Top seats stay well below top-nav
-    const marginTop = Math.round(180 * scale);
-    elTableScene.style.transform = `scale(${scale.toFixed(4)})`;
-    elTableScene.style.marginTop = `${marginTop}px`;
+    syncTableSceneLayout(vpRect);
+    const activeOppId = cameraFocusedOppId || (isPlayingTurns && activeThinkingOppId && cameraZoomEnabled && !skipCurrentPlayback ? activeThinkingOppId : null);
+    if (activeOppId) {
+      focusCameraOnOpponent(activeOppId, { preserveTransition: true });
+    }
   }
 
   window.addEventListener('resize', fitTableScene);
