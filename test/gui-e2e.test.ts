@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
 import { Card } from '../src/card.js';
-import { startServer, type PokerServerInstance } from '../src/gui/server.js';
+import {
+  startServer,
+  type PokerRequestHandlerOptions,
+  type PokerServerInstance,
+} from '../src/gui/server.js';
 import type { PokerGameEngineOptions, SerializedGameState } from '../src/gui/engine.js';
 
 const REQUIRE_PLAYWRIGHT = process.env['REQUIRE_PLAYWRIGHT'] === '1';
@@ -84,6 +88,7 @@ test('e2e (HTTP): loopback bind, same-origin enforcement, built dist assets, por
   const distPublicDir = path.resolve(process.cwd(), 'dist', 'src', 'gui', 'public');
   assert.ok(fs.existsSync(path.join(distPublicDir, 'index.html')), 'dist/src/gui/public/index.html missing');
   assert.ok(fs.existsSync(path.join(distPublicDir, 'game.js')), 'dist/src/gui/public/game.js missing');
+  assert.ok(fs.existsSync(path.join(distPublicDir, 'ads.js')), 'dist/src/gui/public/ads.js missing');
   assert.ok(fs.existsSync(path.join(distPublicDir, 'style.css')), 'dist/src/gui/public/style.css missing');
 
   const instance = await startServer(0, distPublicDir);
@@ -93,13 +98,18 @@ test('e2e (HTTP): loopback bind, same-origin enforcement, built dist assets, por
 
   try {
     // 2. Verify only bundled static assets serve directly from built dist directory, with CSP frame-ancestors 'none'
-    for (const assetPath of ['/', '/index.html', '/game.js', '/style.css']) {
+    for (const assetPath of ['/', '/index.html', '/game.js', '/ads.js', '/style.css']) {
       const res = await fetch(`${baseUrl}${assetPath}`);
       assert.equal(res.status, 200, `Expected 200 for ${assetPath}`);
       if (assetPath === '/' || assetPath === '/index.html') {
         assert.equal(res.headers.get('content-security-policy'), "frame-ancestors 'none'");
       }
     }
+    const adCfgRes = await fetch(`${baseUrl}/api/ad-config`);
+    assert.equal(adCfgRes.status, 200);
+    const adCfg = (await adCfgRes.json()) as { enabled: boolean; provider: string };
+    assert.equal(adCfg.enabled, true);
+    assert.equal(adCfg.provider, 'mock');
     assert.equal((await fetch(`${baseUrl}/not-a-bundled-asset.txt`)).status, 404);
 
     // 3. Security hardening: Host validation (DNS rebinding), exact Origin + JSON Content-Type, malformed URLs, & 413 body cap
@@ -364,6 +374,52 @@ test('e2e (HTTP): static asset handler rejects symlinked files pointing outside 
   }
 });
 
+test('e2e (HTTP): configured publicOrigin serves live AdSense over real TCP while loopback stays mock-only', async () => {
+  const instance = await startServer(0, undefined, undefined, {
+    publicOrigin: 'https://poker.example.com',
+    adConfig: {
+      clientId: 'ca-pub-1234567890123456',
+      slotSide: '1111111111',
+      slotBottom: '2222222222',
+      adsTxtContent: 'google.com, pub-1234567890123456, DIRECT, f08c47fec0942fa0',
+    },
+  });
+  try {
+    const hostedCfg = await sendRawHttpRequest({
+      port: instance.port,
+      method: 'GET',
+      path: '/api/ad-config',
+      headers: { Host: 'poker.example.com' },
+    });
+    assert.equal(hostedCfg.statusCode, 200);
+    assert.deepEqual(JSON.parse(hostedCfg.body), {
+      enabled: true,
+      provider: 'adsense',
+      clientId: 'ca-pub-1234567890123456',
+      slots: { side: '1111111111', bottom: '2222222222' },
+    });
+
+    const loopbackCfg = await sendRawHttpRequest({
+      port: instance.port,
+      method: 'GET',
+      path: '/api/ad-config',
+      headers: { Host: `127.0.0.1:${instance.port}` },
+    });
+    assert.equal(loopbackCfg.statusCode, 200);
+    assert.equal((JSON.parse(loopbackCfg.body) as { provider: string }).provider, 'mock');
+
+    const localhostRejected = await sendRawHttpRequest({
+      port: instance.port,
+      method: 'GET',
+      path: '/api/ad-config',
+      headers: { Host: `localhost:${instance.port}` },
+    });
+    assert.equal(localhostRejected.statusCode, 403);
+  } finally {
+    await instance.close();
+  }
+});
+
 // ============================================================================
 // PART 2: HEADLESS PLAYWRIGHT CHROMIUM BROWSER E2E TESTS
 // ============================================================================
@@ -387,9 +443,12 @@ test(
         turnSpeed?: number;
         viewport?: { width: number; height: number };
         engineOptions?: PokerGameEngineOptions;
+        serverOptions?: Omit<PokerRequestHandlerOptions, 'getBoundPort'>;
+        initialPath?: string;
+        beforeNavigate?: (page: Page) => Promise<void>;
       } = {},
     ): Promise<void> {
-      const instance = await startServer(0, undefined, options.engineOptions);
+      const instance = await startServer(0, undefined, options.engineOptions, options.serverOptions);
       const baseUrl = `http://127.0.0.1:${instance.port}`;
       const context = await browser.newContext({
         viewport: options.viewport ?? { width: 1366, height: 860 },
@@ -411,8 +470,12 @@ test(
         }, options.turnSpeed);
       }
 
+      if (options.beforeNavigate) {
+        await options.beforeNavigate(page);
+      }
+
       try {
-        await page.goto(baseUrl, { waitUntil: 'networkidle' });
+        await page.goto(`${baseUrl}${options.initialPath ?? '/'}`, { waitUntil: 'networkidle' });
         await fn({ page, baseUrl, instance, consoleErrors, pageErrors });
         assert.deepEqual(pageErrors, [], `Unexpected uncaught page errors: ${pageErrors.join('; ')}`);
         assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
@@ -4242,6 +4305,463 @@ test(
               initialButtonSeatIndex: 0,
               random: () => 0.5,
             },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 22: Non-Intrusive Side & Bottom Localhost Mock Ads, Responsive Sizing & Server Disable Precedence
+      // ----------------------------------------------------------------------
+      await t.test('localhost renders exact-sized non-overlapping mock ads, hides cleanly on small viewports, and honors ADS_ENABLED=false over ?ads=mock', async () => {
+        await withGamePage(
+          async ({ page, baseUrl }) => {
+            const externalRequests: string[] = [];
+            page.on('request', (req) => {
+              const url = req.url();
+              if (!url.startsWith(baseUrl) && !url.startsWith('data:') && !url.startsWith('about:')) {
+                externalRequests.push(url);
+              }
+            });
+
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.locator('#btn-random-opponents').click();
+            await page.waitForSelector('dialog#opponent-modal-overlay', { state: 'hidden' });
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+            await page.waitForSelector('#ad-slot-side .mock-ad-card', { timeout: 5000 });
+            await page.waitForSelector('#ad-slot-bottom .mock-ad-card', { timeout: 5000 });
+
+            // 1. Desktop Wide (1440x900): exact 160x600 side & 728x90 bottom frames, zero overlap, zero external requests
+            const desktopLayout = await page.evaluate(() => {
+              const adsApi = (window as unknown as {
+                HighRollerAds: { getMode: () => string; getActiveCreatives: () => Record<string, string> };
+              }).HighRollerAds;
+              const sideEl = document.getElementById('ad-slot-side')!;
+              const bottomEl = document.getElementById('ad-slot-bottom')!;
+              const sideRect = sideEl.getBoundingClientRect();
+              const bottomRect = bottomEl.getBoundingClientRect();
+              const sideFrame = document.getElementById('ad-frame-side')!.getBoundingClientRect();
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const vpRect = document.querySelector('.pov-viewport')!.getBoundingClientRect();
+              const hudRect = document.querySelector('.bottom-hud')!.getBoundingClientRect();
+              const tableRect = document.querySelector('.poker-table-surface')!.getBoundingClientRect();
+              const potsRect = document.getElementById('pots-window')!.getBoundingClientRect();
+              return {
+                mode: adsApi.getMode(),
+                creatives: adsApi.getActiveCreatives(),
+                sideRect: {
+                  left: sideRect.left,
+                  right: sideRect.right,
+                  top: sideRect.top,
+                  bottom: sideRect.bottom,
+                  width: sideRect.width,
+                  height: sideRect.height,
+                },
+                bottomRect: {
+                  left: bottomRect.left,
+                  right: bottomRect.right,
+                  top: bottomRect.top,
+                  bottom: bottomRect.bottom,
+                  width: bottomRect.width,
+                  height: bottomRect.height,
+                },
+                sideFrame: { width: sideFrame.width, height: sideFrame.height, bottom: sideFrame.bottom },
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
+                vpRight: vpRect.right,
+                hudBottom: hudRect.bottom,
+                tableRight: tableRect.right,
+                potsRight: potsRect.right,
+                vw: window.innerWidth,
+                vh: window.innerHeight,
+              };
+            });
+
+            assert.equal(desktopLayout.mode, 'mock');
+            assert.ok(desktopLayout.creatives['side'], 'Side mock ad must be populated');
+            assert.ok(desktopLayout.creatives['bottom'], 'Bottom mock ad must be populated');
+            assert.notEqual(
+              desktopLayout.creatives['side'],
+              desktopLayout.creatives['bottom'],
+              'Side and bottom slots must show distinct random mock ads',
+            );
+            assert.ok(Math.abs(desktopLayout.sideFrame.width - 160) <= 1, `Expected 160px side frame width, got ${desktopLayout.sideFrame.width}`);
+            assert.ok(Math.abs(desktopLayout.sideFrame.height - 600) <= 1, `Expected 600px side frame height, got ${desktopLayout.sideFrame.height}`);
+            assert.ok(desktopLayout.sideFrame.bottom <= desktopLayout.sideRect.bottom + 1, 'Side 160x600 creative must not clip');
+            assert.ok(Math.abs(desktopLayout.bottomFrame.width - 728) <= 1, `Expected 728px desktop bottom frame width, got ${desktopLayout.bottomFrame.width}`);
+            assert.ok(Math.abs(desktopLayout.bottomFrame.height - 90) <= 1, `Expected 90px desktop bottom frame height, got ${desktopLayout.bottomFrame.height}`);
+            assert.ok(desktopLayout.sideRect.left >= desktopLayout.vpRight - 1, 'Side ad must sit strictly outside .pov-viewport');
+            assert.ok(desktopLayout.sideRect.left >= desktopLayout.tableRight - 1, 'Side ad must not overlap poker table');
+            assert.ok(desktopLayout.sideRect.left > desktopLayout.potsRight, 'Side ad must stay clear of Table Pots window');
+            assert.ok(desktopLayout.bottomRect.top >= desktopLayout.hudBottom - 1, 'Bottom ad must sit strictly below .bottom-hud');
+            assert.ok(desktopLayout.bottomRect.bottom <= desktopLayout.vh + 1, 'Bottom ad must stay within viewport');
+            assert.equal(
+              externalRequests.length,
+              0,
+              `Mock mode must make zero external requests, saw: ${externalRequests.join(', ')}`,
+            );
+
+            // Clicking a mock ad shows non-blocking toast without navigating or disrupting gameplay
+            const urlBeforeClick = page.url();
+            await page.locator('#ad-slot-bottom .mock-ad-card').click();
+            await page.waitForSelector('#mock-ad-toast.visible', { timeout: 3000 });
+            assert.equal(page.url(), urlBeforeClick);
+            const toastText = (await page.locator('#mock-ad-toast').textContent()) || '';
+            assert.match(toastText, /Mock Ad Preview \(localhost\)/);
+
+            // 2. Mobile Portrait (390x844): side rail hidden, exact 320x50 bottom banner visible below HUD
+            await page.setViewportSize({ width: 390, height: 844 });
+            await page.waitForTimeout(150);
+            const mobileLayout = await page.evaluate(() => {
+              const sideDisplay = getComputedStyle(document.getElementById('ad-slot-side')!).display;
+              const bottomEl = document.getElementById('ad-slot-bottom')!;
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const bottomRect = bottomEl.getBoundingClientRect();
+              const hudRect = document.querySelector('.bottom-hud')!.getBoundingClientRect();
+              const foldRect = document
+                .querySelector('#action-buttons-group button[data-choice-id="fold"]')!
+                .getBoundingClientRect();
+              return {
+                sideDisplay,
+                bottomDisplay: getComputedStyle(bottomEl).display,
+                bottomTop: bottomRect.top,
+                bottomBottom: bottomRect.bottom,
+                bottomFrameW: bottomFrame.width,
+                bottomFrameH: bottomFrame.height,
+                hudBottom: hudRect.bottom,
+                foldBottom: foldRect.bottom,
+                vh: window.innerHeight,
+              };
+            });
+            assert.equal(mobileLayout.sideDisplay, 'none', 'Side ad rail must hide on mobile portrait');
+            assert.notEqual(
+              mobileLayout.bottomDisplay,
+              'none',
+              'Compact bottom ad banner should remain visible on tall mobile portrait (390x844)',
+            );
+            assert.ok(Math.abs(mobileLayout.bottomFrameW - 320) <= 1, `Expected 320px mobile bottom frame width, got ${mobileLayout.bottomFrameW}`);
+            assert.ok(Math.abs(mobileLayout.bottomFrameH - 50) <= 1, `Expected 50px mobile bottom frame height, got ${mobileLayout.bottomFrameH}`);
+            assert.ok(mobileLayout.bottomTop >= mobileLayout.hudBottom - 1, 'Mobile bottom ad must sit below HUD');
+            assert.ok(mobileLayout.foldBottom <= mobileLayout.bottomTop + 1, 'Fold button must stay above mobile bottom ad');
+            assert.ok(mobileLayout.bottomBottom <= mobileLayout.vh + 1, 'Mobile bottom ad must stay onscreen');
+
+            // 3. Short Landscape (844x390): BOTH ad slots collapse cleanly
+            await page.setViewportSize({ width: 844, height: 390 });
+            await page.waitForTimeout(150);
+            const landscapeDisplays = await page.evaluate(() => ({
+              side: getComputedStyle(document.getElementById('ad-slot-side')!).display,
+              bottom: getComputedStyle(document.getElementById('ad-slot-bottom')!).display,
+            }));
+            assert.equal(landscapeDisplays.side, 'none', 'Side ad must hide on short landscape');
+            assert.equal(landscapeDisplays.bottom, 'none', 'Bottom ad must hide on short landscape');
+
+            // 4. ?ads=off override hides all slots cleanly
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.goto(`${baseUrl}/?ads=off`, { waitUntil: 'domcontentloaded' });
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'disabled';
+            });
+            const offState = await page.evaluate(() => ({
+              sideHidden: document.getElementById('ad-slot-side')!.hidden,
+              bottomHidden: document.getElementById('ad-slot-bottom')!.hidden,
+            }));
+            assert.equal(offState.sideHidden, true);
+            assert.equal(offState.bottomHidden, true);
+          },
+          { turnSpeed: 0.02, engineOptions: { random: () => 0.5 } },
+        );
+
+        // 5. Server-side ADS_ENABLED=false MUST disable ads even when ?ads=mock is passed in the URL
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'disabled';
+            });
+            const disabledState = await page.evaluate(() => ({
+              mode: (window as unknown as { HighRollerAds: { getMode: () => string } }).HighRollerAds.getMode(),
+              sideHidden: document.getElementById('ad-slot-side')!.hidden,
+              bottomHidden: document.getElementById('ad-slot-bottom')!.hidden,
+              sideChildren: document.getElementById('ad-frame-side')!.children.length,
+              bottomChildren: document.getElementById('ad-frame-bottom')!.children.length,
+            }));
+            assert.equal(disabledState.mode, 'disabled');
+            assert.equal(disabledState.sideHidden, true);
+            assert.equal(disabledState.bottomHidden, true);
+            assert.equal(disabledState.sideChildren, 0);
+            assert.equal(disabledState.bottomChildren, 0);
+          },
+          {
+            viewport: { width: 1440, height: 900 },
+            serverOptions: { adConfig: { enabled: false } },
+            initialPath: '/?ads=mock',
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 23: Short Portrait Phone (390x640) River — Bottom Ad Hides So All 5 Community Cards Stay Clear
+      // ----------------------------------------------------------------------
+      await t.test('short portrait phone (390x640) hides bottom ad banner and keeps all 5 River community cards clear of hand rank and player cards', async () => {
+        await withGamePage(
+          async ({ page }) => {
+            await page.locator('#btn-random-opponents').click();
+            await page.waitForSelector('dialog#opponent-modal-overlay', { state: 'hidden' });
+            await page.locator('#action-buttons-group button', { hasText: 'Medium' }).click();
+            await waitForPromptReady(page, 'Pre-flop');
+
+            // Ensure Table Pots is closed (matches short portrait playtest)
+            const potsOpen = await page.evaluate(() => !document.getElementById('pots-window')!.hidden);
+            if (potsOpen) {
+              await page.locator('#pots-toggle-btn').click();
+            }
+
+            // Play to River (calling/checking through Pre-flop, Flop, Turn)
+            for (const nextStreet of ['Flop', 'Turn', 'River']) {
+              const checkOrCall = page.locator(
+                '#action-buttons-group button[data-choice-id="check"], #action-buttons-group button[data-choice-id="call"]',
+              );
+              await checkOrCall.first().click();
+              await waitForPromptReady(page, nextStreet);
+            }
+
+            const riverLayout = await page.evaluate(() => {
+              const bottomDisplay = getComputedStyle(document.getElementById('ad-slot-bottom')!).display;
+              const sideDisplay = getComputedStyle(document.getElementById('ad-slot-side')!).display;
+              const rankRect = document.getElementById('player-hand-rank')!.getBoundingClientRect();
+              const handCardsRect = document.getElementById('player-cards-container')!.getBoundingClientRect();
+              const slots = [0, 1, 2, 3, 4].map((idx) => {
+                const el = document.getElementById(`slot-${idx}`)!;
+                const rect = el.getBoundingClientRect();
+                const hasCard = Boolean(el.querySelector('.card'));
+                const overlapsRank =
+                  rect.right > rankRect.left + 1 &&
+                  rect.left < rankRect.right - 1 &&
+                  rect.bottom > rankRect.top + 1 &&
+                  rect.top < rankRect.bottom - 1;
+                const overlapsHandCards =
+                  rect.right > handCardsRect.left + 1 &&
+                  rect.left < handCardsRect.right - 1 &&
+                  rect.bottom > handCardsRect.top + 1 &&
+                  rect.top < handCardsRect.bottom - 1;
+                return {
+                  idx,
+                  hasCard,
+                  top: rect.top,
+                  bottom: rect.bottom,
+                  overlapsRank,
+                  overlapsHandCards,
+                };
+              });
+              return {
+                bottomDisplay,
+                sideDisplay,
+                rankTop: rankRect.top,
+                slots,
+              };
+            });
+
+            assert.equal(riverLayout.sideDisplay, 'none', 'Side ad must be hidden at 390x640');
+            assert.equal(riverLayout.bottomDisplay, 'none', 'Bottom ad must be hidden on short portrait phone (390x640)');
+            for (const slot of riverLayout.slots) {
+              assert.equal(slot.hasCard, true, `Community slot #slot-${slot.idx} must hold a dealt River card`);
+              assert.equal(
+                slot.overlapsRank,
+                false,
+                `#player-hand-rank (top=${riverLayout.rankTop}) must not cover community card #slot-${slot.idx} (bottom=${slot.bottom})`,
+              );
+              assert.equal(
+                slot.overlapsHandCards,
+                false,
+                `#player-cards-container must not cover community card #slot-${slot.idx}`,
+              );
+            }
+          },
+          {
+            turnSpeed: 0.02,
+            viewport: { width: 390, height: 640 },
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+            },
+          },
+        );
+      });
+
+      // ----------------------------------------------------------------------
+      // TEST 24: Stubbed Hosted AdSense — Exact Breakpoint Sizing, Unclipped Short-Desktop Hide & Hidden-to-Visible Resize
+      // ----------------------------------------------------------------------
+      await t.test('hosted AdSense mounts exact breakpoint unit sizes without clipping, hides short-desktop side slot, and mounts once on hidden-to-visible resize', async () => {
+        const installAdSenseStubs = async (page: Page) => {
+          await page.addInitScript(() => {
+            const pushes: unknown[] = [];
+            (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__ = pushes;
+            (window as unknown as { adsbygoogle: { push: (arg: unknown) => number } }).adsbygoogle = {
+              push(arg: unknown) {
+                pushes.push(arg);
+                return pushes.length;
+              },
+            };
+          });
+          await page.route('**/api/ad-config', async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json; charset=utf-8',
+              body: JSON.stringify({
+                enabled: true,
+                provider: 'adsense',
+                clientId: 'ca-pub-1234567890123456',
+                slots: { side: '1111111111', bottom: '2222222222' },
+              }),
+            });
+          });
+          await page.route('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js*', async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/javascript; charset=utf-8',
+              body: 'window.__ADSENSE_SCRIPT_LOADED__ = true;',
+            });
+          });
+        };
+
+        // 1. Short desktop (1280x640): side 160x600 hides cleanly (zero clipping), bottom mounts exact 728x90
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'adsense';
+            });
+            const shortDesktop = await page.evaluate(() => {
+              const sideSlot = document.getElementById('ad-slot-side')!;
+              const bottomSlot = document.getElementById('ad-slot-bottom')!;
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const bottomIns = bottomSlot.querySelector('ins.adsbygoogle') as HTMLElement | null;
+              const bottomInsRect = bottomIns?.getBoundingClientRect() ?? null;
+              const sideIns = sideSlot.querySelector('ins.adsbygoogle');
+              return {
+                sideDisplay: getComputedStyle(sideSlot).display,
+                sideHidden: sideSlot.hidden,
+                sideHasIns: Boolean(sideIns),
+                bottomDisplay: getComputedStyle(bottomSlot).display,
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
+                bottomInsSize: bottomIns?.dataset['adUnitSize'] ?? null,
+                bottomInsRect: bottomInsRect ? { width: bottomInsRect.width, height: bottomInsRect.height } : null,
+                pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+              };
+            });
+            assert.ok(shortDesktop.sideDisplay === 'none' || shortDesktop.sideHidden, 'Side 160x600 slot must hide at 1280x640');
+            assert.equal(shortDesktop.sideHasIns, false, 'Hidden side slot must not mount an AdSense <ins>');
+            assert.notEqual(shortDesktop.bottomDisplay, 'none');
+            assert.equal(shortDesktop.bottomInsSize, '728x90');
+            assert.ok(Math.abs(shortDesktop.bottomFrame.width - 728) <= 1);
+            assert.ok(Math.abs(shortDesktop.bottomFrame.height - 90) <= 1);
+            assert.ok(Math.abs((shortDesktop.bottomInsRect?.width ?? 0) - 728) <= 1);
+            assert.ok(Math.abs((shortDesktop.bottomInsRect?.height ?? 0) - 90) <= 1);
+            assert.equal(shortDesktop.pushCount, 1);
+          },
+          {
+            viewport: { width: 1280, height: 640 },
+            beforeNavigate: installAdSenseStubs,
+          },
+        );
+
+        // 2. Tall mobile portrait (390x844): bottom mounts exact 320x50 unit matching its 320x50 frame (never 90px)
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'adsense';
+            });
+            const mobileAdSense = await page.evaluate(() => {
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const bottomIns = document.querySelector('#ad-slot-bottom ins.adsbygoogle') as HTMLElement | null;
+              const bottomInsRect = bottomIns?.getBoundingClientRect() ?? null;
+              return {
+                bottomInsSize: bottomIns?.dataset['adUnitSize'] ?? null,
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
+                bottomInsRect: bottomInsRect ? { width: bottomInsRect.width, height: bottomInsRect.height } : null,
+                pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+              };
+            });
+            assert.equal(mobileAdSense.bottomInsSize, '320x50');
+            assert.ok(Math.abs(mobileAdSense.bottomFrame.width - 320) <= 1);
+            assert.ok(Math.abs(mobileAdSense.bottomFrame.height - 50) <= 1);
+            assert.ok(Math.abs((mobileAdSense.bottomInsRect?.width ?? 0) - 320) <= 1);
+            assert.ok(Math.abs((mobileAdSense.bottomInsRect?.height ?? 0) - 50) <= 1);
+            assert.equal(mobileAdSense.pushCount, 1);
+          },
+          {
+            viewport: { width: 390, height: 844 },
+            beforeNavigate: installAdSenseStubs,
+          },
+        );
+
+        // 3. Load hidden at 844x390 -> resize to 1440x900: both slots mount exactly once with zero clipping
+        await withGamePage(
+          async ({ page }) => {
+            await page.waitForFunction(() => {
+              const api = (window as unknown as { HighRollerAds?: { getMode: () => string } }).HighRollerAds;
+              return api?.getMode() === 'adsense';
+            });
+            const initialHidden = await page.evaluate(() => ({
+              sideIns: Boolean(document.querySelector('#ad-slot-side ins.adsbygoogle')),
+              bottomIns: Boolean(document.querySelector('#ad-slot-bottom ins.adsbygoogle')),
+              pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+            }));
+            assert.equal(initialHidden.sideIns, false, 'Side slot must not mount while hidden at 844x390');
+            assert.equal(initialHidden.bottomIns, false, 'Bottom slot must not mount while hidden at 844x390');
+            assert.equal(initialHidden.pushCount, 0);
+
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.waitForFunction(() => {
+              return (
+                Boolean(document.querySelector('#ad-slot-side ins.adsbygoogle')) &&
+                Boolean(document.querySelector('#ad-slot-bottom ins.adsbygoogle'))
+              );
+            });
+
+            const afterResize = await page.evaluate(() => {
+              const sideFrame = document.getElementById('ad-frame-side')!.getBoundingClientRect();
+              const bottomFrame = document.getElementById('ad-frame-bottom')!.getBoundingClientRect();
+              const sideIns = document.querySelector('#ad-slot-side ins.adsbygoogle') as HTMLElement;
+              const bottomIns = document.querySelector('#ad-slot-bottom ins.adsbygoogle') as HTMLElement;
+              const sideInsRect = sideIns.getBoundingClientRect();
+              const bottomInsRect = bottomIns.getBoundingClientRect();
+              return {
+                sideInsSize: sideIns.dataset['adUnitSize'],
+                bottomInsSize: bottomIns.dataset['adUnitSize'],
+                sideFrame: { width: sideFrame.width, height: sideFrame.height },
+                bottomFrame: { width: bottomFrame.width, height: bottomFrame.height },
+                sideInsRect: { width: sideInsRect.width, height: sideInsRect.height },
+                bottomInsRect: { width: bottomInsRect.width, height: bottomInsRect.height },
+                pushCount: (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+              };
+            });
+            assert.equal(afterResize.sideInsSize, '160x600');
+            assert.equal(afterResize.bottomInsSize, '728x90');
+            assert.ok(Math.abs(afterResize.sideFrame.width - 160) <= 1);
+            assert.ok(Math.abs(afterResize.sideFrame.height - 600) <= 1);
+            assert.ok(Math.abs(afterResize.sideInsRect.width - 160) <= 1);
+            assert.ok(Math.abs(afterResize.sideInsRect.height - 600) <= 1);
+            assert.ok(Math.abs(afterResize.bottomFrame.width - 728) <= 1);
+            assert.ok(Math.abs(afterResize.bottomFrame.height - 90) <= 1);
+            assert.ok(Math.abs(afterResize.bottomInsRect.width - 728) <= 1);
+            assert.ok(Math.abs(afterResize.bottomInsRect.height - 90) <= 1);
+            assert.equal(afterResize.pushCount, 2, 'Each AdSense slot should initialize exactly once');
+
+            // Further resize cycles must NOT double-push already-mounted slots
+            await page.setViewportSize({ width: 844, height: 390 });
+            await page.waitForTimeout(100);
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await page.waitForTimeout(100);
+            const pushCountAfterToggle = await page.evaluate(
+              () => (window as unknown as { __ADSENSE_PUSHES__: unknown[] }).__ADSENSE_PUSHES__.length,
+            );
+            assert.equal(pushCountAfterToggle, 2, 'Repeated resizes must not double-push mounted AdSense slots');
+          },
+          {
+            viewport: { width: 844, height: 390 },
+            beforeNavigate: installAdSenseStubs,
           },
         );
       });

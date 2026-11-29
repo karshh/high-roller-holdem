@@ -19,8 +19,95 @@ const ALLOWED_STATIC_ASSETS: Readonly<Record<string, BundledAsset>> = {
   '/': { file: 'index.html', contentType: 'text/html; charset=utf-8', isHtml: true },
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8', isHtml: true },
   '/game.js': { file: 'game.js', contentType: 'application/javascript; charset=utf-8', isHtml: false },
+  '/ads.js': { file: 'ads.js', contentType: 'application/javascript; charset=utf-8', isHtml: false },
   '/style.css': { file: 'style.css', contentType: 'text/css; charset=utf-8', isHtml: false },
 };
+
+const ADSENSE_CLIENT_ID_RE = /^ca-pub-\d{10,20}$/;
+const ADSENSE_SLOT_ID_RE = /^\d{6,20}$/;
+
+export interface AdSlotIds {
+  side: string | null;
+  bottom: string | null;
+}
+
+export interface AdConfigOptions {
+  enabled?: boolean;
+  clientId?: string | null;
+  slotSide?: string | null;
+  slotBottom?: string | null;
+  adsTxtContent?: string | null;
+}
+
+export interface ResolvedAdConfig {
+  enabled: boolean;
+  provider: 'mock' | 'adsense' | 'disabled';
+  clientId: string | null;
+  slots: AdSlotIds;
+  adsTxtContent: string | null;
+}
+
+export function resolveAdConfig(
+  options: AdConfigOptions = {},
+  env: NodeJS.ProcessEnv = process.env,
+  isLoopbackHost = true,
+): ResolvedAdConfig {
+  const envEnabledRaw = env['ADS_ENABLED']?.trim().toLowerCase();
+  const enabledFromEnv =
+    envEnabledRaw === undefined ? undefined : envEnabledRaw !== 'false' && envEnabledRaw !== '0' && envEnabledRaw !== 'off';
+  const enabled = options.enabled ?? enabledFromEnv ?? true;
+
+  const rawAdsTxt = (options.adsTxtContent ?? env['ADS_TXT_CONTENT'] ?? '').trim();
+  const adsTxtContent = rawAdsTxt.length > 0 ? rawAdsTxt : null;
+
+  if (!enabled) {
+    return {
+      enabled: false,
+      provider: 'disabled',
+      clientId: null,
+      slots: { side: null, bottom: null },
+      adsTxtContent,
+    };
+  }
+
+  // On loopback (127.0.0.1 / localhost), always serve non-intrusive random mock ads
+  // so local gameplay and automated tests make zero external ad-network calls.
+  if (isLoopbackHost) {
+    return {
+      enabled: true,
+      provider: 'mock',
+      clientId: null,
+      slots: { side: null, bottom: null },
+      adsTxtContent,
+    };
+  }
+
+  const rawClient = (options.clientId ?? env['ADSENSE_CLIENT_ID'] ?? '').trim();
+  const rawSide = (options.slotSide ?? env['ADSENSE_SLOT_SIDE'] ?? '').trim();
+  const rawBottom = (options.slotBottom ?? env['ADSENSE_SLOT_BOTTOM'] ?? '').trim();
+
+  const validClient = ADSENSE_CLIENT_ID_RE.test(rawClient) ? rawClient : null;
+  const validSide = ADSENSE_SLOT_ID_RE.test(rawSide) ? rawSide : null;
+  const validBottom = ADSENSE_SLOT_ID_RE.test(rawBottom) ? rawBottom : null;
+
+  if (validClient && (validSide || validBottom)) {
+    return {
+      enabled: true,
+      provider: 'adsense',
+      clientId: validClient,
+      slots: { side: validSide, bottom: validBottom },
+      adsTxtContent,
+    };
+  }
+
+  return {
+    enabled: true,
+    provider: 'mock',
+    clientId: null,
+    slots: { side: null, bottom: null },
+    adsTxtContent,
+  };
+}
 
 export function findPublicDir(): string {
   const currentFile = fileURLToPath(import.meta.url);
@@ -48,19 +135,73 @@ export function findPublicDir(): string {
 export interface PokerRequestHandlerOptions {
   /** Returns the actual bound TCP port once listening (enforces exact Host/Origin authority). */
   getBoundPort?: () => number | null;
+  /** Optional AdSense / mock ad configuration overrides. */
+  adConfig?: AdConfigOptions;
+  /** Explicit public origin (e.g. "https://poker.example.com") for hosted deployments. */
+  publicOrigin?: string | null;
+}
+
+interface ParsedPublicOrigin {
+  origin: string;
+  host: string;
+}
+
+interface ValidatedHostAuthority {
+  authority: string;
+  origin: string;
+  isLoopback: boolean;
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+export function parsePublicOrigin(raw: string | null | undefined): ParsedPublicOrigin | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || CONTROL_OR_SPACE_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+    const hostname = parsed.hostname.toLowerCase();
+    if (!hostname || LOOPBACK_HOSTNAMES.has(hostname) || hostname.endsWith('.localhost')) {
+      return null;
+    }
+    return {
+      origin: parsed.origin.toLowerCase(),
+      host: parsed.host.toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function validateHostAuthority(
   hostHeader: string | undefined,
   boundPort: number | null,
-): string | null {
+  publicOrigin: ParsedPublicOrigin | null,
+): ValidatedHostAuthority | null {
   if (typeof hostHeader !== 'string' || hostHeader.length === 0) {
     return null;
   }
   const normalized = hostHeader.trim().toLowerCase();
+  if (publicOrigin && normalized === publicOrigin.host) {
+    return {
+      authority: publicOrigin.host,
+      origin: publicOrigin.origin,
+      isLoopback: false,
+    };
+  }
   if (boundPort !== null) {
     const expected = `${LOOPBACK_HOST}:${boundPort}`;
-    return normalized === expected ? expected : null;
+    if (normalized === expected) {
+      return {
+        authority: expected,
+        origin: `http://${expected}`,
+        isLoopback: true,
+      };
+    }
+    return null;
   }
   const match = LOOPBACK_AUTHORITY_RE.exec(normalized);
   if (!match) return null;
@@ -68,7 +209,11 @@ function validateHostAuthority(
   if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
     return null;
   }
-  return normalized;
+  return {
+    authority: normalized,
+    origin: `http://${normalized}`,
+    isLoopback: true,
+  };
 }
 
 function parseOriginFormTarget(rawUrl: string | undefined): URL | null {
@@ -150,11 +295,14 @@ export function createPokerRequestHandler(
   options: PokerRequestHandlerOptions = {},
 ): (req: http.IncomingMessage, res: http.ServerResponse) => void {
   return (req, res) => {
-    // 1. Validate Host header against configured loopback authority & actual bound port
-    //    before serving HTML, static assets, or API responses (blocks DNS rebinding).
+    // 1. Validate Host header against configured loopback authority & bound port (plus optional
+    //    explicit PUBLIC_ORIGIN for hosted deployments) before serving HTML, assets, or API responses.
     const boundPort = options.getBoundPort ? options.getBoundPort() : null;
-    const authority = validateHostAuthority(req.headers.host, boundPort);
-    if (!authority) {
+    const configuredPublicOrigin = parsePublicOrigin(
+      options.publicOrigin !== undefined ? options.publicOrigin : process.env['PUBLIC_ORIGIN'],
+    );
+    const validatedHost = validateHostAuthority(req.headers.host, boundPort, configuredPublicOrigin);
+    if (!validatedHost) {
       sendJson(res, 403, { error: 'Forbidden: invalid Host header.' });
       return;
     }
@@ -167,7 +315,7 @@ export function createPokerRequestHandler(
     }
 
     const pathname = parsedUrl.pathname;
-    const expectedOrigin = `http://${authority}`;
+    const expectedOrigin = validatedHost.origin;
 
     // 3. API endpoints (same-origin loopback only, no wildcard CORS)
     if (pathname.startsWith('/api/')) {
@@ -205,6 +353,18 @@ export function createPokerRequestHandler(
       // API: GET /api/state
       if (req.method === 'GET' && pathname === '/api/state') {
         sendJson(res, 200, engine.getState());
+        return;
+      }
+
+      // API: GET /api/ad-config
+      if (req.method === 'GET' && pathname === '/api/ad-config') {
+        const resolved = resolveAdConfig(options.adConfig, process.env, validatedHost.isLoopback);
+        sendJson(res, 200, {
+          enabled: resolved.enabled,
+          provider: resolved.provider,
+          clientId: resolved.clientId,
+          slots: resolved.slots,
+        });
         return;
       }
 
@@ -306,9 +466,21 @@ export function createPokerRequestHandler(
       return;
     }
 
-    // 4. Static file serving — strictly allowlisted to the 3 bundled GUI assets,
+    // 4. Static file serving — strictly allowlisted to the bundled GUI assets (and optional /ads.txt),
     //    rejecting symlinks and outside targets, with clickjacking CSP on HTML.
     if (req.method === 'GET') {
+      if (pathname === '/ads.txt') {
+        const resolved = resolveAdConfig(options.adConfig, process.env, validatedHost.isLoopback);
+        if (resolved.adsTxtContent) {
+          res.writeHead(200, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(`${resolved.adsTxtContent}\n`);
+          return;
+        }
+      }
+
       const asset = ALLOWED_STATIC_ASSETS[pathname];
       if (asset) {
         const safePath = resolveBundledAssetPath(publicDir, asset.file);
@@ -356,10 +528,12 @@ export async function startServer(
   preferredPort = 3000,
   publicDir: string = findPublicDir(),
   engineOptions?: PokerGameEngineOptions,
+  serverOptions?: Omit<PokerRequestHandlerOptions, 'getBoundPort'>,
 ): Promise<PokerServerInstance> {
   const engine = new PokerGameEngine(engineOptions);
   let boundPort: number | null = null;
   const server = createPokerServer(engine, publicDir, {
+    ...serverOptions,
     getBoundPort: () => boundPort,
   });
 
