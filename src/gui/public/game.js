@@ -1342,9 +1342,18 @@
     let chosen = null;
     const potsOpen = Boolean(elPotsWindow && elPotsWindow.classList.contains('open'));
     if (potsOpen) {
-      const potsRect = elPotsWindow.getBoundingClientRect();
-      const potsRight = Math.max(0, potsRect.right - vpRect.left);
-      const potsBottom = Math.max(0, potsRect.bottom - vpRect.top);
+      // Use untransformed layout bounds relative to .pov-viewport so reopening Table Pots mid-turn
+      // frames against its final settled box rather than its opening translateX/scale transition.
+      let potsRight;
+      let potsBottom;
+      if (elPotsWindow.offsetParent === elPovViewport) {
+        potsRight = Math.max(0, elPotsWindow.offsetLeft + elPotsWindow.offsetWidth);
+        potsBottom = Math.max(0, elPotsWindow.offsetTop + elPotsWindow.offsetHeight);
+      } else {
+        const potsRect = elPotsWindow.getBoundingClientRect();
+        potsRight = Math.max(0, potsRect.right - vpRect.left);
+        potsBottom = Math.max(0, potsRect.bottom - vpRect.top);
+      }
       const sideCandidate = evaluateRegion(potsRight + 10, fullY0, fullX1, fullY1, true);
       const belowCandidate = evaluateRegion(fullX0, potsBottom + 10, fullX1, fullY1, true);
       if (sideCandidate && belowCandidate) {

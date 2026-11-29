@@ -3736,11 +3736,33 @@ test(
               (window as unknown as { __CAM_OBS__: MutationObserver }).__CAM_OBS__ = obs;
             });
 
+            // Pin browser Math.random so thinking interval is deterministic (~473ms at 0.25x vs ~120ms camera transition)
+            await page.evaluate(() => {
+              Math.random = () => 0.99;
+            });
+
             await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
 
-            // Wait for first opponent (UTG Elon) to be zoomed in and verify framing stays within .pov-viewport
+            // Wait for first opponent (UTG Elon) to be zoomed in, wait for camera transform transition to settle, and verify framing
             await page.waitForSelector('#table-camera.is-zoomed[data-focused-opp-id="elon"]', { timeout: 5000 });
-            await page.waitForTimeout(180); // let 0.25x camera transition settle (~120ms)
+            await page.evaluate(
+              () =>
+                new Promise<void>((resolve) => {
+                  const cam = document.getElementById('table-camera');
+                  if (!cam) return resolve();
+                  const timer = setTimeout(resolve, 200);
+                  cam.addEventListener(
+                    'transitionend',
+                    (ev) => {
+                      if (ev.propertyName === 'transform') {
+                        clearTimeout(timer);
+                        resolve();
+                      }
+                    },
+                    { once: true },
+                  );
+                }),
+            );
             const zoomedFraming = await page.evaluate(() => {
               const vp = document.querySelector('.pov-viewport')!.getBoundingClientRect();
               const seat = document.querySelector('.character-container[data-opp-id="elon"]')!;
@@ -3947,17 +3969,41 @@ test(
       });
 
       // ----------------------------------------------------------------------
-      // TEST 21: PR #34 Responsive Header, Table Pots Avoidance, and Phone Reflow Transition Duration
+      // TEST 21: PR #34 Responsive Header, Table Pots Avoidance, Mid-Turn Reopen, and Phone Reflow Transition Duration
       // ----------------------------------------------------------------------
-      await t.test('header stays onscreen at 690x800, zoomed opponent stays clear of open Table Pots at 690x800 & 390x844, and dialogue wrap preserves zoom transition duration at 1x', async () => {
+      await t.test('header stays onscreen at 690x800, zoomed opponent stays clear of open and mid-turn reopened Table Pots, and dialogue wrap preserves zoom transition duration at 1x', async () => {
+        const waitForTransformSettle = async (page: import('playwright').Page, selector: string, maxMs: number) => {
+          await page.evaluate(
+            ({ sel, timeoutMs }) =>
+              new Promise<void>((resolve) => {
+                const el = document.querySelector(sel);
+                if (!el) return resolve();
+                const timer = setTimeout(resolve, timeoutMs);
+                const onEnd = (ev: Event) => {
+                  if ((ev as TransitionEvent).propertyName === 'transform') {
+                    clearTimeout(timer);
+                    el.removeEventListener('transitionend', onEnd);
+                    resolve();
+                  }
+                };
+                el.addEventListener('transitionend', onEnd);
+              }),
+            { sel: selector, timeoutMs: maxMs },
+          );
+        };
+
         // 1. Intermediate (690x800) & phone (390x844) with Table Pots OPEN:
-        //    all header controls stay onscreen and focused opponent stays completely clear of Table Pots
+        //    pin Math.random so thinking phase (~851ms at 0.45x) far exceeds camera transition (~216ms),
+        //    sample right after #table-camera settles while Elon is still thinking
         for (const vp of [
           { width: 690, height: 800 },
           { width: 390, height: 844 },
         ]) {
           await withGamePage(
             async ({ page }) => {
+              await page.evaluate(() => {
+                Math.random = () => 0.99;
+              });
               for (const id of ['reginald', 'meiling', 'elon', 'buck']) {
                 await page.locator(`.opponent-pick-card[data-opp-id="${id}"]`).click();
               }
@@ -3966,7 +4012,7 @@ test(
 
               await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
               await page.waitForSelector('.character-container.is-thinking[data-opp-id="elon"]', { timeout: 5000 });
-              await page.waitForTimeout(220);
+              await waitForTransformSettle(page, '#table-camera', 320);
 
               const layout = await page.evaluate(() => {
                 const vw = window.innerWidth;
@@ -3985,6 +4031,7 @@ test(
                   a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
                 return {
                   vw,
+                  stillThinking: seat.classList.contains('is-thinking'),
                   headerControls,
                   camState: cam.dataset['cameraState'] || '',
                   camZoom: Number(cam.dataset['cameraZoom'] || '1'),
@@ -3997,6 +4044,7 @@ test(
                 };
               });
 
+              assert.equal(layout.stillThinking, true, `Expected Elon to still be thinking when sampled at ${vp.width}x${vp.height}`);
               for (const ctrl of layout.headerControls) {
                 assert.ok(
                   ctrl.left >= 0 && ctrl.right <= layout.vw + 1,
@@ -4021,7 +4069,7 @@ test(
               assert.equal(layout.avInsideVp, true, `Avatar must stay inside viewport at ${vp.width}x${vp.height}`);
             },
             {
-              turnSpeed: 0.25,
+              turnSpeed: 0.45,
               viewport: vp,
               engineOptions: {
                 initialButtonSeatIndex: 0,
@@ -4031,7 +4079,82 @@ test(
           );
         }
 
-        // 2. Phone (390x844) with Table Pots CLOSED at 1x speed: dialogue wrapping changes viewport height,
+        // 2. Mid-turn Table Pots REOPEN at 460x740 (where final settled panel bounds require the smaller zoom):
+        //    close Table Pots before Easy, reopen it while Elon is thinking, wait for both panel & camera transitions,
+        //    and verify zero overlap against the panel's final settled bounds
+        await withGamePage(
+          async ({ page }) => {
+            await page.evaluate(() => {
+              Math.random = () => 0.99;
+            });
+            for (const id of ['reginald', 'meiling', 'elon', 'buck']) {
+              await page.locator(`.opponent-pick-card[data-opp-id="${id}"]`).click();
+            }
+            await page.locator('#btn-confirm-opponents').click();
+            await waitForPromptReady(page, 'Choose table difficulty:');
+            await page.locator('#pots-toggle-btn').click();
+
+            await page.locator('#action-buttons-group button', { hasText: 'Easy' }).click();
+            await page.waitForSelector('#table-camera.is-zoomed[data-focused-opp-id="elon"]', { timeout: 5000 });
+            const zoomBeforeReopen = await page.evaluate(() =>
+              Number(document.getElementById('table-camera')?.dataset['cameraZoom'] || '1'),
+            );
+            assert.ok(zoomBeforeReopen > 1.5, `Expected larger zoom with Table Pots closed at 460x740, saw ${zoomBeforeReopen}`);
+
+            // Reopen Table Pots mid-turn while Elon is still thinking (~1135ms thinking phase at 0.6x)
+            await page.locator('#pots-toggle-btn').click();
+            await Promise.all([
+              waitForTransformSettle(page, '#pots-window', 320),
+              waitForTransformSettle(page, '#table-camera', 420),
+            ]);
+
+            const afterReopen = await page.evaluate(() => {
+              const cam = document.getElementById('table-camera')!;
+              const vpRect = document.querySelector('.pov-viewport')!.getBoundingClientRect();
+              const potsRect = document.getElementById('pots-window')!.getBoundingClientRect();
+              const seat = document.querySelector('.character-container[data-opp-id="elon"]')!;
+              const np = seat.querySelector('.character-nameplate')!.getBoundingClientRect();
+              const bub = seat.querySelector('.opponent-bubble')!.getBoundingClientRect();
+              const av = seat.querySelector('.opponent-avatar')!.getBoundingClientRect();
+              const overlaps = (a: DOMRect, b: DOMRect) =>
+                a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+              return {
+                stillThinking: seat.classList.contains('is-thinking'),
+                camState: cam.dataset['cameraState'] || '',
+                camZoom: Number(cam.dataset['cameraZoom'] || '1'),
+                npOverlapsPots: overlaps(np, potsRect),
+                bubOverlapsPots: overlaps(bub, potsRect),
+                avOverlapsPots: overlaps(av, potsRect),
+                npInsideVp: np.left >= vpRect.left - 2 && np.right <= vpRect.right + 2 && np.top >= vpRect.top - 2,
+                bubInsideVp: bub.left >= vpRect.left - 2 && bub.right <= vpRect.right + 2 && bub.top >= vpRect.top - 2,
+                avInsideVp: av.bottom <= vpRect.bottom + 2,
+              };
+            });
+
+            assert.equal(afterReopen.stillThinking, true, 'Expected Elon to still be thinking after reopening Table Pots');
+            assert.equal(afterReopen.camState, 'focused');
+            assert.ok(
+              afterReopen.camZoom < zoomBeforeReopen - 0.1,
+              `Reopening Table Pots at 460x740 must reduce zoom to fit final panel bounds (before=${zoomBeforeReopen}, after=${afterReopen.camZoom})`,
+            );
+            assert.equal(afterReopen.npOverlapsPots, false, 'Reopened Table Pots must not overlap Elon nameplate at 460x740');
+            assert.equal(afterReopen.bubOverlapsPots, false, 'Reopened Table Pots must not overlap Elon speech bubble at 460x740');
+            assert.equal(afterReopen.avOverlapsPots, false, 'Reopened Table Pots must not overlap Elon avatar at 460x740');
+            assert.equal(afterReopen.npInsideVp, true);
+            assert.equal(afterReopen.bubInsideVp, true);
+            assert.equal(afterReopen.avInsideVp, true);
+          },
+          {
+            turnSpeed: 0.6,
+            viewport: { width: 460, height: 740 },
+            engineOptions: {
+              initialButtonSeatIndex: 0,
+              random: () => 0.5,
+            },
+          },
+        );
+
+        // 3. Phone (390x844) with Table Pots CLOSED at 1x speed: dialogue wrapping changes viewport height,
         //    and the camera zoom-in transition duration must stay > 0s (never snapped to 0ms / .camera-instant)
         await withGamePage(
           async ({ page }) => {
